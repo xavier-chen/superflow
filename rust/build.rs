@@ -6,10 +6,20 @@ fn main() {
     ] {
         println!("cargo:rerun-if-changed={path}");
     }
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
-        || std::env::var_os("CARGO_FEATURE_DESKTOP").is_none()
-    {
+    if std::env::var_os("CARGO_FEATURE_DESKTOP").is_none() {
         return;
+    }
+    match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
+        Ok("linux") => {
+            // The X11 keyboard backend loads its own dependent libraries.
+            // Use a transitive RPATH so all three libraries can stay together.
+            println!(
+                "cargo:rustc-link-arg-bin=superflow-rust=-Wl,--disable-new-dtags,-rpath,$ORIGIN/lib"
+            );
+            return;
+        }
+        Ok("windows") => {}
+        _ => return,
     }
     let numbers = concat!(
         env!("CARGO_PKG_VERSION_MAJOR"),

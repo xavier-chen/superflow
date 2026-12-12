@@ -60,7 +60,11 @@ cargo run --locked --bin superflow-package --manifest-path rust/Cargo.toml -- \
 
 Use the target executable and matching Rust target triple for Windows or
 Linux. Windows ZIP packaging uses the system `tar` with ZIP support. Linux
-uses `.tar.gz`. The macOS ZIP contains an application bundle signed locally.
+uses `.tar.gz`. For Linux packaging, set `SUPERFLOW_LINUX_X11_RUNTIME` to a
+directory containing `libxkbcommon.so.0`, `libxkbcommon-x11.so.0`,
+`libxcb-xkb.so.1`, and their combined `X11_RUNTIME_NOTICES.txt`, built for
+the same target and supported distribution baseline. The archive carries
+these libraries for X11 viewing. The macOS ZIP contains an application bundle signed locally.
 For a Developer ID build, pass `SUPERFLOW_MAC_SIGNING_IDENTITY` to the
 packager and notarize the resulting archive before distributing it. Each
 archive contains setup instructions and third-party notices generated from

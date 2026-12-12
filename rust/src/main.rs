@@ -21,6 +21,8 @@ mod settings;
 mod windows;
 mod windowshare;
 mod wire;
+#[cfg(all(target_os = "linux", feature = "desktop"))]
+mod x11_runtime;
 
 use anyhow::{Context, Result, bail, ensure};
 use std::{

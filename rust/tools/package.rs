@@ -8,6 +8,9 @@ use std::{
     process::Command,
 };
 
+#[path = "../src/x11_runtime.rs"]
+mod x11_runtime;
+
 const ICON: &[u8] = include_bytes!("../../docs/assets/app-icon.png");
 const APP: &str = "SuperFlow Rust Preview.app";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -60,6 +63,9 @@ fn main() -> Result<()> {
         };
         fs::copy(&binary, package.join(name))?;
         fs::write(package.join("SuperFlow.png"), ICON)?;
+        if platform == "linux" {
+            linux_runtime(&package, architecture)?;
+        }
     }
     let staged_archive = stage.path().join(&filename);
     if platform == "macos" {
@@ -86,6 +92,28 @@ fn main() -> Result<()> {
     let archive = output.join(filename);
     fs::rename(staged_archive, &archive)?;
     println!("{}", archive.display());
+    Ok(())
+}
+
+fn linux_runtime(package: &Path, architecture: &str) -> Result<()> {
+    let source = env::var_os("SUPERFLOW_LINUX_X11_RUNTIME")
+        .map(PathBuf::from)
+        .context(
+            "set SUPERFLOW_LINUX_X11_RUNTIME to the target X11 keyboard libraries directory",
+        )?;
+    let libraries = package.join("lib");
+    fs::create_dir(&libraries)?;
+    for library in x11_runtime::LIBRARIES {
+        let binary = source.join(library);
+        validate_binary(&binary, architecture, "linux")
+            .with_context(|| format!("validate {library}"))?;
+        fs::copy(binary, libraries.join(library))?;
+    }
+    fs::copy(
+        source.join("X11_RUNTIME_NOTICES.txt"),
+        package.join("X11_RUNTIME_NOTICES.txt"),
+    )
+    .context("copy the X11 keyboard library copyright and licenses")?;
     Ok(())
 }
 

@@ -164,6 +164,37 @@ fn install_files(executable: &Path, target: &Locations) -> Result<()> {
     if fs::canonicalize(&target.executable).ok() == fs::canonicalize(executable).ok() {
         return Ok(());
     }
+    #[cfg(target_os = "linux")]
+    {
+        let source = executable
+            .parent()
+            .context("missing application directory")?
+            .join("lib");
+        let destination = target
+            .executable
+            .parent()
+            .context("missing installation directory")?
+            .join("lib");
+        for library in crate::x11_runtime::LIBRARIES {
+            let candidate = source.join(library);
+            if candidate.is_file() {
+                write_atomic(&destination.join(library), |out| {
+                    io::copy(&mut File::open(candidate)?, out)?;
+                    Ok(())
+                })?;
+            }
+        }
+        let notices = source.with_file_name("X11_RUNTIME_NOTICES.txt");
+        if notices.is_file() {
+            write_atomic(
+                &destination.with_file_name("X11_RUNTIME_NOTICES.txt"),
+                |out| {
+                    io::copy(&mut File::open(notices)?, out)?;
+                    Ok(())
+                },
+            )?;
+        }
+    }
     let permissions = fs::metadata(executable)?.permissions();
     write_atomic(&target.executable, |out| {
         io::copy(&mut File::open(executable)?, out)?;
