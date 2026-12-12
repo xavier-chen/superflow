@@ -3,13 +3,16 @@
 package desktop
 
 import (
+	"runtime"
+
 	"fyne.io/fyne/v2"
 	fynedesktop "fyne.io/fyne/v2/driver/desktop"
-	"runtime"
 )
 
+func menuBarOnly() bool { return runtime.GOOS == "darwin" }
+
 func (g *gui) closeWindow() {
-	if !g.quitting && g.app.Preferences().BoolWithFallback("close-to-tray", true) && (g.canRecover || g.trayAvailable) {
+	if !g.quitting && (menuBarOnly() || g.app.Preferences().BoolWithFallback("close-to-tray", true) && (g.canRecover || g.trayAvailable)) {
 		g.window.Hide()
 		g.visible.Store(false)
 		return
@@ -40,6 +43,9 @@ func (g *gui) syncTray(available bool) {
 	}
 }
 func (g *gui) backgroundDescription() string {
+	if menuBarOnly() {
+		return tr("Sharing continues when you close the window. Open SuperFlow from its menu bar icon.")
+	}
 	if g.trayAvailable {
 		return tr("Sharing continues when you close the window. Use the tray or reopen SuperFlow to return.")
 	}

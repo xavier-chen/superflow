@@ -22,8 +22,6 @@ import (
 func (g *gui) settingsPage() fyne.CanvasObject {
 	header := g.heading(tr("Settings"), tr("Preferences, system checks, and installation"), nil)
 	language := card(container.NewBorder(nil, nil, widget.NewLabel(tr("Language")), g.languagePicker(nil), nil))
-	background := newToggle(g.app.Preferences().BoolWithFallback("close-to-tray", true))
-	background.OnChanged = func(value bool) { g.app.Preferences().SetBool("close-to-tray", value) }
 	auto := newToggle(g.app.Preferences().BoolWithFallback("start-sharing", false))
 	auto.OnChanged = func(value bool) { g.app.Preferences().SetBool("start-sharing", value) }
 	login := newToggle(integration.AutoStartEnabled())
@@ -40,7 +38,18 @@ func (g *gui) settingsPage() fyne.CanvasObject {
 		}, nil)
 	}
 	g.backgroundHint = explain(g.backgroundDescription())
-	behavior := card(container.NewVBox(text(tr("App behavior"), 17, textColor, true), space(10), container.NewBorder(nil, nil, widget.NewLabel(tr("Keep running when the window closes")), background, nil), g.backgroundHint, space(4), container.NewBorder(nil, nil, widget.NewLabel(tr("Resume sharing when SuperFlow opens")), auto, nil), container.NewBorder(nil, nil, widget.NewLabel(tr("Start in the background at sign-in")), login, nil), explain(tr("Sign-in startup installs SuperFlow for the current user without requiring administrator access."))))
+	behaviorContents := container.NewVBox(text(tr("App behavior"), 17, textColor, true), space(10))
+	if !menuBarOnly() {
+		background := newToggle(g.app.Preferences().BoolWithFallback("close-to-tray", true))
+		background.OnChanged = func(value bool) { g.app.Preferences().SetBool("close-to-tray", value) }
+		behaviorContents.Add(container.NewBorder(nil, nil, widget.NewLabel(tr("Keep running when the window closes")), background, nil))
+	}
+	behaviorContents.Add(g.backgroundHint)
+	behaviorContents.Add(space(4))
+	behaviorContents.Add(container.NewBorder(nil, nil, widget.NewLabel(tr("Resume sharing when SuperFlow opens")), auto, nil))
+	behaviorContents.Add(container.NewBorder(nil, nil, widget.NewLabel(tr("Start in the background at sign-in")), login, nil))
+	behaviorContents.Add(explain(tr("Sign-in startup installs SuperFlow for the current user without requiring administrator access.")))
+	behavior := card(behaviorContents)
 	status := explain(tr("Checking system…"))
 	g.supportStatus = status
 	refresh := widget.NewButtonWithIcon(tr("Check again"), theme.ViewRefreshIcon(), func() { g.checkSystem(status) })
@@ -78,7 +87,7 @@ func (g *gui) checkSystem(label *widget.Label) {
 	go func() {
 		options := input.Options{}
 		if c != nil {
-			options = input.Options{Capture: c.Mode == "hub", Devices: c.InputDevices, Width: c.ScreenWidth, Height: c.ScreenHeight}
+			options = input.Options{Capture: true, Devices: c.InputDevices, Width: c.ScreenWidth, Height: c.ScreenHeight}
 		} else {
 			options.Devices = input.SuggestedDevices()
 			options.Capture = true

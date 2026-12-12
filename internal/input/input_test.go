@@ -20,6 +20,41 @@ type fakeSink struct {
 	fail            bool
 }
 
+type cursorReceiverDriver struct {
+	fakeDriver
+	entries int
+}
+
+func (d *cursorReceiverDriver) RestoreCursor() { d.entries++ }
+
+func TestReceiverRestoresCursorOnNewFocus(t *testing.T) {
+	driver := &cursorReceiverDriver{}
+	receiver := NewReceiver(driver)
+	for _, event := range []wire.Event{
+		{Type: "focus", Epoch: 1, X: .998, Y: .5},
+		{Type: "move", Epoch: 1, Sequence: 1, X: .9, Y: .5},
+		{Type: "focus", Epoch: 1, X: .998, Y: .5},
+		{Type: "blur", Epoch: 1},
+		{Type: "focus", Epoch: 2, X: .998, Y: .5},
+	} {
+		if err := receiver.Apply(event); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if driver.entries != 2 {
+		t.Fatalf("restored cursor %d times, want once per new focus", driver.entries)
+	}
+}
+
+type physicalDriver struct {
+	fakeDriver
+	keys    map[uint16]bool
+	buttons map[uint8]bool
+}
+
+func (d *physicalDriver) KeyPressed(key uint16) bool      { return d.keys[key] }
+func (d *physicalDriver) ButtonPressed(button uint8) bool { return d.buttons[button] }
+
 func (s *fakeSink) SendInput(e wire.Event) bool { s.events = append(s.events, e); return !s.fail }
 func (s *fakeSink) SendMotion(e wire.Event)     { s.motions = append(s.motions, e) }
 func TestReceiverReleasesAndOrders(t *testing.T) {
@@ -110,4 +145,124 @@ func TestRouterQueueFailureRestoresLocal(t *testing.T) {
 	if r.active != "mac" {
 		t.Fatal("queue overflow captured local input")
 	}
+}
+
+func TestRouterRecoversLostReleaseAfterClickingDevice(t *testing.T) {
+	d := &physicalDriver{keys: map[uint16]bool{4: true}}
+	s := &fakeSink{}
+	r := NewRouter("mac", []config.Screen{{Name: "mac"}, {Name: "linux", X: 1}}, d, nil)
+	r.Add("linux", s)
+	r.Handle(Local{Event: wire.Event{Type: "key", Key: 4, Down: true}})
+	if err := r.Select("linux"); err != nil {
+		t.Fatal(err)
+	}
+	d.keys[4] = false // The release happened while the event tap was interrupted.
+	r.cooldown = time.Now().Add(-time.Second)
+	r.Handle(Local{Event: wire.Event{Type: "move"}, DeltaX: -.6})
+	if r.active != "mac" {
+		t.Fatalf("lost key release blocked the return edge: target is %q", r.active)
+	}
+	if len(s.events) != 3 || s.events[2].Type != "blur" {
+		t.Fatalf("expected a release before blur, got %+v", s.events)
+	}
+	release := s.events[1]
+	if release.Type != "key" || release.Key != 4 || release.Down || release.Validate() != nil {
+		t.Fatalf("invalid recovery release: %+v", release)
+	}
+	r.Handle(Local{Event: wire.Event{Type: "key", Key: 5, Down: true}})
+	r.cooldown = time.Now().Add(-time.Second)
+	r.Handle(Local{Event: wire.Event{Type: "move", X: 1, Y: .4}, DeltaX: .02})
+	if r.active != "linux" {
+		t.Fatalf("could not reenter the peer after returning: target is %q", r.active)
+	}
+}
+
+func TestRouterPhysicalDragAndExplicitReturn(t *testing.T) {
+	d := &physicalDriver{buttons: map[uint8]bool{1: true}}
+	r := NewRouter("mac", []config.Screen{{Name: "mac"}, {Name: "linux", X: 1}}, d, nil)
+	r.Add("linux", &fakeSink{})
+	if err := r.Select("linux"); err != nil {
+		t.Fatal(err)
+	}
+	r.Handle(Local{Event: wire.Event{Type: "button", Button: 1, Down: true}})
+	r.cooldown = time.Now().Add(-time.Second)
+	r.Handle(Local{Event: wire.Event{Type: "move"}, DeltaX: -.6})
+	if r.active != "linux" {
+		t.Fatal("switched during a physical drag")
+	}
+	if err := r.Select("mac"); err != nil {
+		t.Fatalf("explicit return was blocked: %v", err)
+	}
+	d.buttons[1] = false // The release did not reach the capture callback.
+	r.cooldown = time.Now().Add(-time.Second)
+	r.Handle(Local{Event: wire.Event{Type: "move", X: 1, Y: .4}, DeltaX: .02})
+	if r.active != "linux" {
+		t.Fatalf("lost button release blocked reentry: target is %q", r.active)
+	}
+}
+
+type acknowledgingSink struct{ fakeSink }
+
+func (*acknowledgingSink) RequiresFocusAck() bool { return true }
+
+type captureStateDriver struct {
+	fakeDriver
+	remote bool
+}
+
+func (d *captureStateDriver) SetRemote(remote bool) error {
+	d.remote = remote
+	return nil
+}
+
+func TestHandoffRequiresAcknowledgmentBeforeCapturing(t *testing.T) {
+	driver := &captureStateDriver{}
+	r := NewRouter("mac", []config.Screen{{Name: "mac"}, {Name: "ubuntu", X: 1}}, driver, nil)
+	sink := &acknowledgingSink{}
+	r.Add("ubuntu", sink)
+	if r.Handle(Local{Event: wire.Event{Type: "move", X: 1}, DeltaX: .01}) || driver.remote {
+		t.Fatal("local pointer was grabbed before the other device replied")
+	}
+	first := sink.events[0].Epoch
+	if accepted, err := r.AcceptInbound("ubuntu", func() error { return nil }); accepted || err != nil {
+		t.Fatal("crossed handoff was accepted while already requesting the peer")
+	}
+	r.ConfirmHandoff("ubuntu", first, false)
+	if r.pending != nil || r.active != "mac" || driver.remote {
+		t.Fatal("rejected handoff did not preserve local control")
+	}
+	r.Handle(Local{Event: wire.Event{Type: "move", X: 1}, DeltaX: .01})
+	second := sink.events[len(sink.events)-1].Epoch
+	r.ConfirmHandoff("ubuntu", first, true)
+	if driver.remote {
+		t.Fatal("received a stale acknowledgment")
+	}
+	r.ConfirmHandoff("ubuntu", second, true)
+	if r.active != "ubuntu" || !driver.remote {
+		t.Fatal("the accepted handoff did not activate remote control")
+	}
+	r.Local()
+	if r.active != "mac" || driver.remote {
+		t.Fatal("local control did not release the grab")
+	}
+}
+
+func TestInboundFocusBlocksLocalEdgeUntilReleased(t *testing.T) {
+	driver := &captureStateDriver{}
+	r := NewRouter("mac", []config.Screen{{Name: "mac"}, {Name: "ubuntu", X: 1}}, driver, nil)
+	sink := &acknowledgingSink{}
+	r.Add("ubuntu", sink)
+	if accepted, err := r.AcceptInbound("ubuntu", func() error { return nil }); !accepted || err != nil {
+		t.Fatal("could not claim local input")
+	}
+	r.Handle(Local{Event: wire.Event{Type: "move", X: 1}, DeltaX: .01})
+	if len(sink.events) != 0 || driver.remote {
+		t.Fatal("receiving keyboard and mouse input allowed the destination to hide its cursor")
+	}
+	r.ReleaseInbound("ubuntu")
+	r.Handle(Local{Event: wire.Event{Type: "move", X: 1}, DeltaX: .01})
+	if len(sink.events) != 1 {
+		t.Fatal("edge input remained blocked after remote control ended")
+	}
+	r.Local()
 }

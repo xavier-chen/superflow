@@ -12,7 +12,7 @@ import (
 
 // DialAny races invitation addresses with a small stagger. Each candidate must
 // pass the existing pinned TLS handshake; every losing connection is closed.
-func DialAny(parent context.Context, c *config.Config) (*Session, error) {
+func DialAny(parent context.Context, c *config.Config, windows ...bool) (*Session, error) {
 	addresses := []string{c.Server}
 	seen := map[string]bool{c.Server: true}
 	for _, address := range c.ServerAlternates {
@@ -22,7 +22,7 @@ func DialAny(parent context.Context, c *config.Config) (*Session, error) {
 		}
 	}
 	if len(addresses) == 1 {
-		return Dial(parent, c)
+		return Dial(parent, c, windows...)
 	}
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
@@ -74,7 +74,7 @@ func DialAny(parent context.Context, c *config.Config) (*Session, error) {
 					return nil, ctx.Err()
 				}
 				cancel()
-				return authenticateClient(parent, result.conn, c)
+				return authenticateClient(parent, result.conn, c, windows...)
 			}
 			last = result.err
 		}

@@ -205,6 +205,12 @@ func validateLibrary(path, platform, arch string) error {
 		if err == nil {
 			defer file.Close()
 			valid = arch == "amd64" && file.Cpu == macho.CpuAmd64 || arch == "arm64" && file.Cpu == macho.CpuArm64
+			if valid {
+				err = validateMacOSDeployment(file)
+				if err != nil {
+					return fmt.Errorf("Opus: %w", err)
+				}
+			}
 		} else {
 			fat, e := macho.OpenFat(path)
 			if e != nil {
@@ -213,6 +219,9 @@ func validateLibrary(path, platform, arch string) error {
 			defer fat.Close()
 			for _, part := range fat.Arches {
 				if arch == "amd64" && part.Cpu == macho.CpuAmd64 || arch == "arm64" && part.Cpu == macho.CpuArm64 {
+					if err := validateMacOSDeployment(part.File); err != nil {
+						return fmt.Errorf("Opus: %w", err)
+					}
 					valid = true
 				}
 			}

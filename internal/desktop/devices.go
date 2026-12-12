@@ -13,6 +13,7 @@ import (
 	"fyne.io/fyne/v2/widget"
 	core "superflow.local/superflow/internal/app"
 	"superflow.local/superflow/internal/config"
+	"superflow.local/superflow/internal/windowshare"
 )
 
 type deviceTile struct {
@@ -20,14 +21,10 @@ type deviceTile struct {
 	name, detail string
 	icon         fyne.Resource
 	active       bool
+	connected    bool
 	tap          func()
 }
 
-func newTile(name, detail string, icon fyne.Resource, active bool, tap func()) *deviceTile {
-	t := &deviceTile{name: name, detail: detail, icon: icon, active: active, tap: tap}
-	t.ExtendBaseWidget(t)
-	return t
-}
 func (t *deviceTile) CreateRenderer() fyne.WidgetRenderer {
 	return newMonitorRenderer(t)
 }
@@ -75,44 +72,42 @@ func (g *gui) workspaceView() fyne.CanvasObject {
 	screens := []config.Screen{{Name: name}}
 	if g.config != nil {
 		name = g.config.Name
-		screens = append([]config.Screen(nil), g.config.Screens...)
+		source := g.config.Screens
+		if len(g.status.Screens) > 0 {
+			source = g.status.Screens
+		}
+		screens = append([]config.Screen(nil), source...)
 	}
 	details := map[string]string{name: tr("This computer")}
+	online := map[string]bool{name: true}
 	for _, p := range g.status.Peers {
 		details[p.Name] = tr("Connected")
+		online[p.Name] = true
 	}
 	for _, s := range screens {
 		if _, ok := details[s.Name]; !ok {
 			details[s.Name] = tr("Offline")
 		}
 	}
-	maxX := 0
-	for _, s := range screens {
-		maxX = max(maxX, s.X)
-	}
-	screens = append(screens, config.Screen{Name: "\x00add", X: maxX + 1})
 	board := newScreenBoard(screens, name, nil)
 	board.readOnly = true
 	board.focus = g.status.Target
 	board.details = details
+	board.online = online
 	board.onTap = func(target string) {
-		if target == "\x00add" {
-			g.addDevice()
-			return
-		}
 		if target == name {
 			if g.config == nil {
 				g.setup()
-			} else if g.config.Mode == "hub" {
+			} else if g.status.CanControl {
 				g.perform("Returned to this computer", g.service.ReturnLocal, nil)
 			}
 			return
 		}
-		if g.peer(target) != nil && g.config != nil && g.config.Mode == "hub" && g.config.Input {
+		if g.peer(target) != nil && g.config != nil && g.status.CanControl {
 			g.perform("Input switched to the selected device", func() error { return g.service.Select(target) }, nil)
 		}
 	}
-	return container.NewScroll(board)
+	return board
 }
 
 func (g *gui) overviewRoutes() fyne.CanvasObject {
@@ -153,11 +148,11 @@ func (g *gui) overviewRoutes() fyne.CanvasObject {
 }
 
 type deviceRow struct {
-	root            fyne.CanvasObject
-	status, metrics *widget.Label
-	control         *widget.Button
-	volume          *widget.Slider
-	gain            *widget.Label
+	root                      fyne.CanvasObject
+	status, metrics           *widget.Label
+	control, windows, display *widget.Button
+	volume                    *widget.Slider
+	gain                      *widget.Label
 }
 
 func (g *gui) devicesPage() fyne.CanvasObject {
@@ -165,7 +160,13 @@ func (g *gui) devicesPage() fyne.CanvasObject {
 	add.Importance = widget.HighImportance
 	g.devices = container.NewVBox()
 	g.deviceRows = map[string]*deviceRow{}
-	return container.NewBorder(container.NewVBox(g.heading(tr("Devices"), tr("Connections and per-device system volume"), add), space(24)), nil, nil, nil, container.NewVScroll(g.devices))
+	var actions fyne.CanvasObject = add
+	if windowshare.CanShare() {
+		window := widget.NewButtonWithIcon(tr("Share window"), theme.ContentCopyIcon(), func() { g.startScreenShare(windowshare.ApplicationWindows) })
+		desktop := widget.NewButton(tr("Share desktop"), func() { g.startScreenShare(windowshare.Displays) })
+		actions = container.NewHBox(window, desktop, add)
+	}
+	return container.NewBorder(container.NewVBox(g.heading(tr("Devices"), tr("Connections and per-device system volume"), actions), space(24)), nil, nil, nil, container.NewVScroll(g.devices))
 }
 func (g *gui) newDeviceRow(name string) *deviceRow {
 	r := &deviceRow{status: widget.NewLabel(tr("Waiting for connection")), metrics: widget.NewLabel("—"), gain: widget.NewLabel("")}
@@ -175,7 +176,18 @@ func (g *gui) newDeviceRow(name string) *deviceRow {
 	r.control = widget.NewButtonWithIcon(tr("Control device"), theme.DesktopIcon(), func() {
 		g.perform("Input switched to the selected device", func() error { return g.service.Select(name) }, nil)
 	})
-	header := container.NewBorder(nil, nil, container.NewHBox(widget.NewIcon(theme.ComputerIcon()), text(name, 17, textColor, true)), r.control, nil)
+	r.windows = widget.NewButtonWithIcon(tr("Remote windows"), theme.ContentCopyIcon(), func() {
+		if peer := g.peer(name); peer != nil && peer.WindowBrowser {
+			g.browseRemoteWindows(*peer, windowshare.ApplicationWindows)
+		}
+	})
+	r.display = widget.NewButton(tr("Remote desktop"), func() {
+		if peer := g.peer(name); peer != nil && peer.WindowBrowser {
+			g.browseRemoteWindows(*peer, windowshare.Displays)
+		}
+	})
+	header := container.NewBorder(nil, nil, container.NewHBox(widget.NewIcon(theme.ComputerIcon()), text(name, 17, textColor, true)),
+		container.NewHBox(r.windows, r.display, r.control), nil)
 	r.volume = widget.NewSlider(0, 2)
 	r.volume.Step = .05
 	r.volume.SetValue(gainValue(g.config, name))
@@ -212,6 +224,13 @@ func (g *gui) fillDevices() {
 			g.deviceRows[name] = row
 		}
 		peer := g.peer(name)
+		if peer != nil && peer.WindowBrowser {
+			row.windows.Show()
+			row.display.Show()
+		} else {
+			row.windows.Hide()
+			row.display.Hide()
+		}
 		if peer == nil {
 			row.status.SetText(tr("Offline · Reconnects automatically"))
 			row.metrics.SetText(tr("Waiting for an encrypted connection"))
@@ -219,7 +238,7 @@ func (g *gui) fillDevices() {
 		} else {
 			row.status.SetText(fmt.Sprintf(tr("Connected · %s"), peer.Address))
 			row.metrics.SetText(fmt.Sprintf(tr("RTT %.1f ms    Buffer %d ms    Concealed %d    Lost %d"), peer.RTTMS, peer.Audio.System.BufferedMS, peer.Audio.System.Concealed, peer.PacketsLost))
-			if g.config != nil && g.config.Input && !g.busy {
+			if g.status.CanControl && !g.busy {
 				row.control.Enable()
 			} else {
 				row.control.Disable()
@@ -244,6 +263,12 @@ func (g *gui) layoutPage() fyne.CanvasObject {
 		return body
 	}
 	c := g.config.Clone()
+	if c.Mode == "node" && len(g.status.Screens) > 1 && len(g.status.Peers) > 0 {
+		edit.Hide()
+		board := newScreenBoard(g.status.Screens, c.Name, nil)
+		board.readOnly = true
+		return container.NewBorder(body, widget.NewLabel(tr("Edit this shared layout on the device that created the invitation.")), nil, nil, card(board))
+	}
 	save := widget.NewButtonWithIcon(tr("Save layout"), theme.ConfirmIcon(), nil)
 	save.Importance = widget.HighImportance
 	save.Disable()
@@ -254,5 +279,5 @@ func (g *gui) layoutPage() fyne.CanvasObject {
 		g.applyFrom(c, next)
 	}
 	bottom := container.NewBorder(nil, nil, widget.NewLabel(tr("Drag the screens into position, then save the layout.")), save, nil)
-	return container.NewBorder(body, container.NewVBox(space(16), bottom), nil, nil, card(container.NewScroll(board)))
+	return container.NewBorder(body, container.NewVBox(space(16), bottom), nil, nil, card(board))
 }

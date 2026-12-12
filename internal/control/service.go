@@ -11,25 +11,30 @@ import (
 	"strconv"
 	"sync"
 
+	"github.com/quic-go/quic-go"
+
 	"superflow.local/superflow/internal/app"
 	"superflow.local/superflow/internal/clipboard"
 	"superflow.local/superflow/internal/config"
 	"superflow.local/superflow/internal/discovery"
 	"superflow.local/superflow/internal/i18n"
+	"superflow.local/superflow/internal/transport"
 )
 
 type Service struct {
-	op        sync.Mutex
-	mu        sync.Mutex
-	ctx       context.Context
-	path      string
-	config    *config.Config
-	runtime   *app.App
-	cancel    context.CancelFunc
-	done      chan struct{}
-	lastError string
-	browser   *discovery.Browser
-	clipboard clipboard.Backend
+	op            sync.Mutex
+	mu            sync.Mutex
+	ctx           context.Context
+	path          string
+	config        *config.Config
+	runtime       *app.App
+	cancel        context.CancelFunc
+	done          chan struct{}
+	lastError     string
+	browser       *discovery.Browser
+	clipboard     clipboard.Backend
+	window        func(context.Context, transport.Hello, *quic.Stream)
+	windowBrowser bool
 }
 
 func New(ctx context.Context, path string) (*Service, error) {
@@ -74,6 +79,8 @@ func (s *Service) start() error {
 	}
 	r.LayoutChanges = make(chan []config.Screen, 16)
 	r.ClipboardBackend = s.clipboard
+	r.WindowHandler = s.window
+	r.WindowBrowser = s.windowBrowser
 	ctx, cancel := context.WithCancel(s.ctx)
 	done := make(chan struct{})
 	s.runtime = r
@@ -92,6 +99,24 @@ func (s *Service) start() error {
 		s.mu.Unlock()
 	}()
 	return nil
+}
+
+// UseWindowSharing registers the desktop's receiving prompt before Start.
+func (s *Service) UseWindowSharing(handler func(context.Context, transport.Hello, *quic.Stream), browse bool) {
+	s.mu.Lock()
+	s.window = handler
+	s.windowBrowser = browse
+	s.mu.Unlock()
+}
+
+func (s *Service) OpenWindow(ctx context.Context, id string) (*quic.Stream, error) {
+	s.mu.Lock()
+	runtime := s.runtime
+	s.mu.Unlock()
+	if runtime == nil {
+		return nil, errors.New(i18n.T("Start sharing"))
+	}
+	return runtime.OpenWindow(ctx, id)
 }
 
 // EnableDiscovery is opt-in at the desktop entry point; unit tests and core

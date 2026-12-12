@@ -2,4 +2,6 @@
 
 package desktop
 
-func installReopen(func()) {}
+import "fyne.io/fyne/v2"
+
+func configureNativeApp(fyne.Window) {}

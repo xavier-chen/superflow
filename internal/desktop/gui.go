@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"image/color"
 	"log/slog"
 	"strings"
 	"sync"
@@ -28,6 +29,7 @@ import (
 	"superflow.local/superflow/internal/i18n"
 	"superflow.local/superflow/internal/input"
 	"superflow.local/superflow/internal/instance"
+	"superflow.local/superflow/internal/windowshare"
 )
 
 func Available() bool { return true }
@@ -68,6 +70,7 @@ type gui struct {
 	canRecover                bool
 	trayAvailable             bool
 	backgroundHint            *widget.Label
+	screenShare               *screenShareUI
 }
 type guiLog struct {
 	mu   sync.Mutex
@@ -105,10 +108,10 @@ func Run(ctx context.Context, path string, options ...Options) error {
 	a.Settings().SetTheme(superTheme{})
 	a.SetIcon(fyne.NewStaticResource("superflow.svg", []byte(brand.SVG)))
 	g := newGUI(ctx, cancel, a, service)
-	g.canRecover = true
+	g.canRecover = !menuBarOnly()
 	background := len(options) > 0 && options[0].Background && g.config != nil
 	a.Lifecycle().SetOnStarted(func() {
-		installReopen(g.reveal)
+		configureNativeApp(g.window)
 		if g.config == nil {
 			fyne.Do(g.setup)
 		}
@@ -136,16 +139,7 @@ func Run(ctx context.Context, path string, options ...Options) error {
 		g.perform("Resuming sharing…", g.service.Start, nil)
 	}
 	go g.watch()
-	go func() {
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-guard.Activations:
-				fyne.Do(g.reveal)
-			}
-		}
-	}()
+	g.listenForLaunches(guard.Activations)
 	a.Run()
 	return nil
 }
@@ -154,6 +148,9 @@ func newGUI(ctx context.Context, cancel context.CancelFunc, a fyne.App, service 
 	g := &gui{app: a, window: a.NewWindow("SuperFlow"), service: service, ctx: ctx, cancel: cancel, config: service.Config(), status: service.Snapshot(), lastBytes: map[string][2]uint64{}, log: &guiLog{}}
 	g.visible.Store(true)
 	_ = service.UseClipboard(g.clipboardBackend())
+	if windowshare.CodecAvailable() {
+		service.UseWindowSharing(g.offerScreen, windowshare.CanShare())
+	}
 	g.window.Resize(fyne.NewSize(1120, 820))
 	g.window.SetPadded(false)
 	g.buildContent(0)
@@ -264,7 +261,7 @@ func (g *gui) overviewPage() fyne.CanvasObject {
 	g.rtt = text("—", 13, textColor, false)
 	g.traffic = text("↑ 0 K  ↓ 0 K", 13, textColor, false)
 	metric := func(label string, value fyne.CanvasObject, width float32) fyne.CanvasObject {
-		min := canvas.NewRectangle(background)
+		min := canvas.NewRectangle(color.Transparent)
 		min.SetMinSize(fyne.NewSize(width, 1))
 		return container.NewStack(min, container.NewHBox(text(label, 12, mutedColor, false), value))
 	}
@@ -273,12 +270,16 @@ func (g *gui) overviewPage() fyne.CanvasObject {
 	edit := widget.NewButtonWithIcon(tr("Arrange screens"), theme.SettingsIcon(), func() { g.showPage(4) })
 	edit.Importance = widget.LowImportance
 	mapHeading := container.NewBorder(nil, nil, text(tr("Device layout"), 14, textColor, true), edit, nil)
-	g.workspace = container.NewStack(space(190))
-	board := container.NewBorder(container.NewVBox(mapHeading, space(8)), container.NewVBox(space(8), rule(), telemetry), nil, nil, g.workspace)
+	g.workspace = container.NewStack(space(122))
+	board := card(container.NewBorder(mapHeading, container.NewVBox(rule(), telemetry), nil, nil, g.workspace))
 	section := container.NewVBox(text(tr("Shared features"), 14, textColor, true), space(8), g.overviewRoutes())
-	footer := container.NewHBox(text(tr("Shortcuts"), 11, mutedColor, false), text("Ctrl + Alt + Esc", 11, textColor, false), text(tr("Return to this computer"), 11, mutedColor, false), layout.NewSpacer(), text(tr("Closes to background · Reopen to return"), 11, mutedColor, false))
+	backgroundHint := tr("Closes to background · Reopen to return")
+	if menuBarOnly() {
+		backgroundHint = tr("Reopen from the menu bar")
+	}
+	footer := container.NewHBox(text(tr("Shortcuts"), 11, mutedColor, false), text("Ctrl + Alt + Esc", 11, textColor, false), text(tr("Return to this computer"), 11, mutedColor, false), layout.NewSpacer(), text(backgroundHint, 11, mutedColor, false))
 	bottom := container.NewVBox(space(16), section, space(12), footer)
-	return container.NewBorder(container.NewVBox(header, space(20), rule(), space(12)), bottom, nil, nil, board)
+	return container.NewBorder(container.NewVBox(header, space(20)), bottom, nil, nil, board)
 }
 func (g *gui) watch() {
 	clock := time.NewTimer(time.Second)
@@ -401,6 +402,8 @@ func (g *gui) refresh() {
 	}
 	if g.status.LastError != "" && !g.busy {
 		g.message.SetText(g.status.LastError)
+	} else if g.status.CaptureError != "" && !g.busy {
+		g.message.SetText(g.status.CaptureError)
 	}
 	g.updateTray()
 }
@@ -463,14 +466,36 @@ func (g *gui) applyFrom(expected, next *config.Config) {
 		return g.service.Apply(ctx, expected, next)
 	}, func() { g.showPage(g.page) })
 }
+func (g *gui) listenForLaunches(activations <-chan struct{}) {
+	if menuBarOnly() {
+		return
+	}
+	go func() {
+		for {
+			select {
+			case <-g.ctx.Done():
+				return
+			case <-activations:
+				fyne.Do(g.reveal)
+			}
+		}
+	}()
+}
+
 func (g *gui) reveal() {
+	if g.quitting {
+		return
+	}
+	g.visible.Store(true)
 	g.activated()
 	g.window.Show()
 	g.window.RequestFocus()
 	revealNative(g.window)
 }
 func (g *gui) activated() {
-	g.visible.Store(true)
+	if !g.visible.Load() {
+		return
+	}
 	g.config = g.service.Config()
 	g.status = g.service.Snapshot()
 	g.refresh()
@@ -483,6 +508,9 @@ func (g *gui) workspaceSignature() string {
 		screens = g.config.Screens
 		name = g.config.Name
 		mode = g.config.Mode
+	}
+	if len(g.status.Screens) != 0 {
+		screens = g.status.Screens
 	}
 	var peers []string
 	for _, p := range g.status.Peers {
@@ -512,7 +540,7 @@ func (g *gui) updateTray() {
 	if g.tray == nil {
 		return
 	}
-	key := g.status.State + fmt.Sprint(len(g.status.Peers))
+	key := g.status.State + fmt.Sprint(len(g.status.Peers), g.screenShare != nil)
 	if key == g.lastTray {
 		return
 	}
@@ -529,6 +557,10 @@ func (g *gui) updateTray() {
 	quit := item(tr("Quit SuperFlow"), g.quit)
 	quit.IsQuit = true
 	menu := fyne.NewMenu("SuperFlow", status, fyne.NewMenuItemSeparator(), item(tr("Open SuperFlow"), g.reveal), item(toggle, g.toggle), item(tr("Return to this computer"), func() { g.perform("Returned to this computer", g.service.ReturnLocal, nil) }), item(tr("Add device"), func() { g.reveal(); g.addDevice() }), fyne.NewMenuItemSeparator(), quit)
+	if current := g.screenShare; current != nil {
+		index := len(menu.Items) - 2
+		menu.Items = append(menu.Items[:index:index], item(tr("Stop screen share"), current.cancel), menu.Items[index], quit)
+	}
 	g.tray.SetSystemTrayMenu(menu)
 	g.trayMenu = menu
 }

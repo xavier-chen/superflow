@@ -14,7 +14,7 @@ func Check(o Options) error {
 	if o.Width <= 0 || o.Height <= 0 {
 		o.Width, o.Height = DesktopSize()
 	}
-	if o.Capture {
+	if o.Capture && (os.Getenv("DISPLAY") == "" || os.Getenv("WAYLAND_DISPLAY") != "") {
 		if len(o.Devices) == 0 {
 			return errors.New(i18n.T("No physical keyboard or mouse detected. Connect one or choose its path in the advanced layout settings."))
 		}
@@ -37,4 +37,18 @@ func Check(o Options) error {
 		}
 	}
 	return nil
+}
+
+func readableDevices(paths []string) bool {
+	if len(paths) == 0 {
+		return false
+	}
+	for _, path := range paths {
+		f, err := os.Open(path)
+		if err != nil {
+			return false
+		}
+		f.Close()
+	}
+	return true
 }

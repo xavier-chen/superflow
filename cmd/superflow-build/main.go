@@ -95,6 +95,9 @@ func buildTarget(options buildOptions) error {
 	command.Stdout = os.Stdout
 	command.Stderr = os.Stderr
 	for _, entry := range os.Environ() {
+		if options.Desktop && options.OS == "darwin" && strings.HasPrefix(entry, "MACOSX_DEPLOYMENT_TARGET=") {
+			continue
+		}
 		if !strings.HasPrefix(entry, "GOOS=") && !strings.HasPrefix(entry, "GOARCH=") && !strings.HasPrefix(entry, "CGO_ENABLED=") {
 			command.Env = append(command.Env, entry)
 		}
@@ -102,6 +105,18 @@ func buildTarget(options buildOptions) error {
 	cgo := "0"
 	if options.Desktop {
 		cgo = "1"
+		if options.OS == "darwin" {
+			command.Env = append(command.Env, "MACOSX_DEPLOYMENT_TARGET="+macOSMinimum)
+			// Include the deployment target in the Cgo flags so Go's cache won't
+			// reuse object files compiled against the host's minimum version.
+			for _, key := range []string{"CGO_CFLAGS", "CGO_CXXFLAGS", "CGO_LDFLAGS"} {
+				flags := os.Getenv(key)
+				if flags == "" {
+					flags = "-O2 -g"
+				}
+				command.Env = append(command.Env, key+"="+flags+" -mmacosx-version-min="+macOSMinimum)
+			}
+		}
 	}
 	command.Env = append(command.Env, "CGO_ENABLED="+cgo, "GOOS="+options.OS, "GOARCH="+options.Arch)
 	if err := command.Run(); err != nil {

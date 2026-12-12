@@ -27,7 +27,7 @@ SuperFlow is a Go desktop app for people who work across several computers. Move
 | **Keyboard and mouse** | Arrange computers in a drag-and-drop layout, cross screen edges, and return to your local computer with `Ctrl+Alt+Esc`. |
 | **System audio and microphone** | Mix system audio from multiple sources with per-device volume. Route a microphone independently when you need it. |
 | **Text clipboard** | Copy and paste UTF-8 text across paired computers. The clipboard already on a machine stays local when it connects. |
-| **Connections and tray** | Pair with one invitation, reconnect automatically, and manage sharing from the tray. Reopen the app to return to your existing window. |
+| **Connections and tray** | Pair with one invitation, reconnect automatically, and manage sharing from the tray. On macOS, return to the window from the menu bar icon. |
 
 <details>
 <summary>How SuperFlow sends data</summary>
@@ -56,6 +56,14 @@ Open the resulting app and pair your computers:
 
 Under **Settings**, you can install SuperFlow into your application menu and optionally start it in the background at sign-in.
 
+### Interactive screen sharing preview
+
+In the 0.8.0-alpha preview, choose **Devices → Remote windows** on a connected computer to request its list of open windows. After pairing, select one application window to open its viewer and optionally use your keyboard and mouse there. **Remote desktop** opens a separate display selector. macOS 14 or later and Linux X11 can share their windows. Video uses H.264 through VideoToolbox on macOS. Linux uses an available hardware encoder and includes a Go software fallback. No separate encoder needs to be installed. [Screen sharing setup](docs/GO.md#远程窗口与桌面)
+
+### Bidirectional keyboard and mouse
+
+Both computers can start an edge crossing with their own keyboard and mouse. A paired computer uses the same screen layout as the device that created its invitation. Connected pairs exchange input directly over their existing QUIC connection. Devices connected only to the same invitation owner cannot yet cross directly between one another.
+
 ## Platforms
 
 | Platform | Desktop output | Setup notes |
@@ -83,7 +91,7 @@ SuperFlow 是一款用 Go 开发的跨平台桌面工具。在同一张桌子上
 - **键鼠与屏幕布局**支持拖拽排列设备、屏幕边缘切换和 `Ctrl+Alt+Esc` 返回本机。
 - **声音与麦克风**可以独立设置。多路系统声音支持混音和单独调节音量。
 - **文本剪贴板**在已配对的设备间同步。首次连接时，已有剪贴板内容保留在本机。
-- **托盘与连接**支持一份邀请配对、自动重连和后台共享。关窗后重新打开应用，即可回到原窗口。
+- **托盘与连接**支持一份邀请配对、自动重连和后台共享。Mac 上关闭窗口后，从菜单栏图标回到主窗口。
 
 ### 快速开始
 
@@ -105,7 +113,11 @@ go run ./cmd/superflow-build --desktop
 
 在 **设置** 可安装到当前用户的应用菜单、开启登录后后台启动、检查系统权限。Mac 键鼠需要辅助功能和输入监控权限，Linux 键鼠可能需要设备访问权限。Mac 系统声音采集及把远端麦克风交给其他应用使用时，需要虚拟声卡。Wayland 键鼠仍为实验功能。
 
-**当前版本为 0.7.0-alpha。** 桌面构建目标为 Apple Silicon、Windows x64 和 Linux x64/ARM64。Linux 托盘和剪贴板通过隔离桌面会话验证，Windows 已通过打包检查。Windows 真机、更多 Wayland 桌面及真实登录启动仍待验证。
+在 0.8.0-alpha 预览版中，配对后可从 **设备 → 远端窗口** 请求打开另一台电脑的单个应用窗口。需要查看显示器的全部内容时，使用 **远端桌面**。已配对设备可以直接打开单窗口查看器，按需使用键鼠并匹配分辨率。共享来源支持 macOS 14+ 和 Linux X11，两端通过 H.264 传输画面，无需安装额外编解码工具。 [详细设置](docs/GO.md#远程窗口与桌面)
+
+两台已配对的电脑都可以用自己的实体键鼠从相邻边缘接管另一台。连接沿用邀请创建端的布局，键鼠和窗口数据通过两台设备之间的加密连接传输。多台设备加入同一个邀请创建端后，加入端之间的直连跨屏仍待支持。
+
+**GitHub 当前发行版为 0.7.0-alpha。** 桌面构建目标为 Apple Silicon、Windows x64 和 Linux x64/ARM64。Linux 托盘和剪贴板通过隔离桌面会话验证，Windows 已通过打包检查。Windows 真机、更多 Wayland 桌面及真实登录启动仍待验证。
 
 [完整配置与平台要求](docs/GO.md) · [测试记录](docs/GO-TESTING.md) · [开源致谢](ACKNOWLEDGMENTS.md#开源致谢)
 

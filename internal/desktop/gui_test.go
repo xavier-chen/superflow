@@ -142,12 +142,12 @@ func TestDragLayoutDoesNotOverwriteOrOverlap(t *testing.T) {
 	_ = test.WidgetRenderer(board)
 	board.Refresh()
 	first := board.tiles[0]
-	first.Move(fyne.NewPos(board.origin.X+cellWidth, board.origin.Y))
+	first.Move(fyne.NewPos(board.origin.X+board.step.Width, board.origin.Y))
 	first.DragEnd()
 	if changed != 0 || board.screens[0].X != 0 {
 		t.Fatal("overlapping layout accepted")
 	}
-	first.Move(fyne.NewPos(board.origin.X-cellWidth, board.origin.Y))
+	first.Move(fyne.NewPos(board.origin.X-board.step.Width, board.origin.Y))
 	first.DragEnd()
 	if changed != 1 || board.screens[0].X != -1 {
 		t.Fatal("drag did not snap")
@@ -238,5 +238,52 @@ func TestDiagnosticsExcludePairingAndClipboardContent(t *testing.T) {
 		if value != "" && strings.Contains(summary, value) {
 			t.Fatal("diagnostics exposed pairing material")
 		}
+	}
+}
+
+func TestWorkspaceFitsDeviceCardsWithoutScrolling(t *testing.T) {
+	g := testGUI(t, true)
+	g.status.Screens = []config.Screen{
+		{Name: g.config.Name}, {Name: "Linux", X: 1}, {Name: "Mac", X: 1, Y: 1},
+	}
+	g.refresh()
+	board, ok := g.workspace.Objects[0].(*screenBoard)
+	if !ok {
+		t.Fatal("the overview embeds the device board in a scroll view")
+	}
+	renderer := test.WidgetRenderer(board)
+	wide := fyne.NewSize(720, 244)
+	board.Resize(wide)
+	renderer.Layout(wide)
+	if board.tiles[1].Position().X <= board.tiles[0].Position().X ||
+		board.tiles[2].Position().Y <= board.tiles[1].Position().Y {
+		t.Fatal("the overview lost the configured screen arrangement")
+	}
+	before := board.tiles[0].Size()
+	for _, size := range []fyne.Size{{Width: 360, Height: 126}, {Width: 530, Height: 208}, wide} {
+		board.Resize(size)
+		renderer.Layout(size)
+		for _, tile := range board.tiles {
+			p, s := tile.Position(), tile.Size()
+			if p.X < 0 || p.Y < 0 || p.X+s.Width > size.Width || p.Y+s.Height > size.Height {
+				t.Fatalf("device %q extends outside %v: position %v, size %v", tile.name, size, p, s)
+			}
+		}
+		if size != wide && board.tiles[0].Size() == before && size.Width < 500 {
+			t.Fatal("cards did not adapt to a smaller window")
+		}
+	}
+}
+
+func TestMacWindowCloseKeepsSharingAndIgnoresForegroundActivation(t *testing.T) {
+	if !menuBarOnly() {
+		t.Skip("macOS menu-bar behavior")
+	}
+	g := testGUI(t, true)
+	g.app.Preferences().SetBool("close-to-tray", false)
+	g.closeWindow()
+	g.activated()
+	if g.visible.Load() || g.quitting {
+		t.Fatal("closing should hide the menu-bar window until it is opened from the menu bar")
 	}
 }

@@ -1,4 +1,4 @@
-//go:build desktop && (!windows || ci)
+//go:build desktop && ((!windows && !darwin) || ci)
 
 package desktop
 

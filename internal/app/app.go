@@ -27,6 +27,12 @@ type App struct {
 	ResolveServer                    func(pin, fallback string) string
 	LayoutChanges                    chan []config.Screen
 	ClipboardBackend                 clipboard.Backend
+	WindowHandler                    func(context.Context, transport.Hello, *quic.Stream)
+	WindowBrowser                    bool
+	inputMu                          sync.Mutex
+	inputOwner                       *transport.Session
+	inputEpoch                       uint64
+	captureError                     string
 	gains                            map[string]float64
 	config                           *config.Config
 	mu                               sync.Mutex
@@ -89,20 +95,25 @@ func (a *App) Run(ctx context.Context) (result error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	if c.Input {
-		d, err := input.New(input.Options{Devices: c.InputDevices, Width: c.ScreenWidth, Height: c.ScreenHeight, Capture: c.Mode == "hub"})
-		if err != nil {
-			return err
-		}
+		d, err := input.New(input.Options{Devices: c.InputDevices, Width: c.ScreenWidth, Height: c.ScreenHeight})
 		a.mu.Lock()
-		a.driver = d
-		defer d.Close()
-		a.receiver = input.NewReceiver(d)
-		defer a.receiver.Reset()
-		a.router = input.NewRouter(c.Name, c.Screens, d, func(name string) { a.focus.Store(name); slog.Info(i18n.T("Input target changed"), "device", name) })
-		a.canControl = true
+		if err != nil {
+			a.captureError = err.Error()
+		} else {
+			a.driver = d
+			a.receiver = input.NewReceiver(d)
+			a.router = input.NewRouter(c.Name, c.Screens, d, func(name string) {
+				a.focus.Store(name)
+				slog.Info(i18n.T("Input target changed"), "device", name)
+			})
+			a.canControl = true
+		}
 		a.mu.Unlock()
-		defer a.router.Local()
-		defer func() { a.mu.Lock(); a.canControl = false; a.mu.Unlock() }()
+		if d != nil {
+			defer d.Close()
+			defer a.receiver.Reset()
+			defer a.router.Local()
+		}
 	}
 	if c.Clipboard {
 		b := a.ClipboardBackend
@@ -178,13 +189,26 @@ func (a *App) Run(ctx context.Context) (result error) {
 		wg.Add(1)
 		go func() { defer wg.Done(); a.clip.Run(ctx) }()
 	}
-	if c.Input && c.Mode == "hub" {
+	if a.driver != nil {
 		run(func() error {
-			err := a.driver.Capture(ctx, a.router.Handle)
-			if err == nil && ctx.Err() == nil {
-				return errors.New(i18n.T("Local input capture has stopped"))
+			options := input.Options{Devices: c.InputDevices, Width: c.ScreenWidth, Height: c.ScreenHeight, Capture: true}
+			err := input.Check(options)
+			if err == nil {
+				err = a.driver.Capture(ctx, a.router.Handle)
 			}
-			return err
+			if ctx.Err() != nil {
+				return nil
+			}
+			if err == nil {
+				err = errors.New(i18n.T("Local input capture has stopped"))
+			}
+			a.router.Local()
+			a.mu.Lock()
+			a.canControl = false
+			a.captureError = err.Error()
+			a.mu.Unlock()
+			<-ctx.Done()
+			return nil
 		})
 	}
 	if c.Mode == "hub" {
@@ -245,7 +269,10 @@ func (a *App) register(s *transport.Session) error {
 	}
 	a.status = "connected"
 	a.lastError = ""
-	if a.router != nil && a.config.Mode == "hub" {
+	if a.router != nil && (a.config.Mode == "hub" || s.Peer.PeerInput) {
+		if a.config.Mode == "node" {
+			a.configurePeerLayout(s.Peer)
+		}
 		a.router.Add(s.Peer.Name, s)
 	}
 	slog.Info(i18n.T("Device connected"), "name", s.Peer.Name, "address", s.RemoteAddr())
@@ -271,26 +298,29 @@ func (a *App) serve(ctx context.Context, s *transport.Session) {
 			a.router.Remove(s.Peer.Name)
 		}
 		a.mu.Unlock()
-		if a.receiver != nil {
-			_ = a.receiver.Reset()
-		}
+		a.releasePeerInput(s)
 		a.audio.Remove(s.Peer.ID)
 		slog.Info(i18n.T("Device disconnected. Releasing remote input."), "name", s.Peer.Name)
 	}()
 	apply := func(e wire.Event) {
-		if a.config.Mode != "node" {
+		if a.config.Mode != "node" && !s.Peer.PeerInput {
 			s.Close()
 			return
 		}
-		if a.receiver != nil {
-			if err := a.receiver.Apply(e); err != nil {
-				slog.Error(i18n.T("Input injection failed"), "error", err)
-				s.Close()
+		if e.Type == "focus_ack" || e.Type == "focus_denied" {
+			if a.router != nil && s.Peer.FocusAck {
+				a.router.ConfirmHandoff(s.Peer.Name, e.Epoch, e.Type == "focus_ack")
 			}
+			return
+		}
+		if err := a.receivePeerInput(s, e); err != nil {
+			slog.Error(i18n.T("Input injection failed"), "error", err)
+			s.Close()
 		}
 	}
 	err := s.Run(ctx, transport.Handlers{
-		Input: apply,
+		Input:  apply,
+		Window: a.WindowHandler,
 		Clipboard: func(text string) {
 			if a.clip != nil {
 				a.clip.Push(clipboard.Update{Source: s.Peer.ID, Text: text})
@@ -299,7 +329,7 @@ func (a *App) serve(ctx context.Context, s *transport.Session) {
 		Datagram: func(b []byte) {
 			switch b[0] {
 			case wire.DatagramMotion:
-				if a.config.Mode == "node" && a.receiver != nil {
+				if a.receiver != nil && (a.config.Mode == "node" || s.Peer.PeerInput) {
 					if e, err := wire.ParseMotion(b); err == nil {
 						apply(e)
 					}
@@ -352,7 +382,11 @@ func (a *App) hub(ctx context.Context) error {
 		go func() {
 			defer wg.Done()
 			defer func() { <-slots }()
-			s, err := transport.Accept(ctx, conn, a.config)
+			a.mu.Lock()
+			c := a.config.Clone()
+			c.Input = a.receiver != nil
+			a.mu.Unlock()
+			s, err := transport.Accept(ctx, conn, c, a.WindowHandler != nil, a.WindowBrowser)
 			if err != nil {
 				_ = conn.CloseWithError(1, "authentication failed")
 				return
@@ -368,7 +402,7 @@ func (a *App) node(ctx context.Context) error {
 			return nil
 		}
 		c := a.connectionConfig()
-		s, err := transport.DialAny(ctx, c)
+		s, err := transport.DialAny(ctx, c, a.WindowHandler != nil, a.WindowBrowser)
 		if err == nil {
 			backoff = 500 * time.Millisecond
 			a.serve(ctx, s)
@@ -393,6 +427,7 @@ func (a *App) node(ctx context.Context) error {
 func (a *App) connectionConfig() *config.Config {
 	a.mu.Lock()
 	c := a.config.Clone()
+	c.Input = a.receiver != nil
 	a.mu.Unlock()
 	if a.ResolveServer != nil {
 		original := c.Server

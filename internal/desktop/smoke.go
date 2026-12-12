@@ -72,13 +72,16 @@ func CheckNative(parent context.Context, output string, withTray, checkClipboard
 	a.Settings().SetTheme(superTheme{})
 	a.SetIcon(fyne.NewStaticResource("SuperFlow.svg", []byte(brand.SVG)))
 	g := newGUI(ctx, cancel, a, service)
-	g.canRecover = true
+	g.canRecover = !menuBarOnly()
 	g.audioLoaded = true
 	g.initializeTray()
 	g.window.SetCloseIntercept(g.closeWindow)
 	a.Lifecycle().SetOnEnteredForeground(func() { fyne.Do(g.activated) })
 	started := make(chan struct{})
-	a.Lifecycle().SetOnStarted(func() { close(started) })
+	a.Lifecycle().SetOnStarted(func() {
+		configureNativeApp(g.window)
+		close(started)
+	})
 	if err = service.Start(); err != nil {
 		return err
 	}
@@ -87,16 +90,7 @@ func CheckNative(parent context.Context, output string, withTray, checkClipboard
 		defer done()
 		_ = service.Stop(stop)
 	}()
-	go func() {
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-guard.Activations:
-				fyne.Do(g.reveal)
-			}
-		}
-	}()
+	g.listenForLaunches(guard.Activations)
 	result := make(chan error, 1)
 	go func() {
 		select {
@@ -142,6 +136,9 @@ func (g *gui) nativeChecks(ctx context.Context, output, path string, watcher nat
 	}
 	if err := wait(func() bool { return g.service.Snapshot().State == "listening" }); err != nil {
 		return err
+	}
+	if !g.visible.Load() && menuBarOnly() {
+		fyne.DoAndWait(g.reveal)
 	}
 	if !g.visible.Load() {
 		forwarded, err := instance.Open(ctx, path)
@@ -234,7 +231,30 @@ func (g *gui) nativeChecks(ctx context.Context, output, path string, watcher nat
 		secondary.Close()
 		return errors.New("a second launch created another instance")
 	}
-	if err = wait(func() bool { return g.visible.Load() }); err != nil {
+	if menuBarOnly() {
+		if g.visible.Load() {
+			return errors.New("a second launch reopened the menu-bar window")
+		}
+		var open func()
+		fyne.DoAndWait(func() {
+			if g.trayMenu == nil {
+				return
+			}
+			for _, item := range g.trayMenu.Items {
+				if item.Label == tr("Open SuperFlow") {
+					open = item.Action
+					return
+				}
+			}
+		})
+		if open == nil {
+			return errors.New("menu bar is missing the Open SuperFlow action")
+		}
+		open()
+		if err = wait(g.visible.Load); err != nil {
+			return err
+		}
+	} else if err = wait(func() bool { return g.visible.Load() }); err != nil {
 		return err
 	}
 	if watcher != nil {

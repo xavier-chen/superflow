@@ -4,6 +4,7 @@ package desktop
 
 import (
 	"math"
+	"sort"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/theme"
@@ -11,20 +12,19 @@ import (
 	"superflow.local/superflow/internal/config"
 )
 
-const cellWidth float32 = 190
-const cellHeight float32 = 192
-
 type screenBoard struct {
 	widget.BaseWidget
 	screens  []config.Screen
 	local    string
 	origin   fyne.Position
+	step     fyne.Size
 	dragging bool
 	changed  func()
 	tiles    []*dragScreen
 	readOnly bool
 	focus    string
 	details  map[string]string
+	online   map[string]bool
 	onTap    func(string)
 }
 
@@ -41,14 +41,10 @@ func (b *screenBoard) CreateRenderer() fyne.WidgetRenderer {
 		if screen.Name == b.local {
 			detail = tr("This computer · Drag to arrange")
 		}
-		base := &deviceTile{name: screen.Name, detail: detail, icon: theme.ComputerIcon(), active: screen.Name == b.local}
+		base := &deviceTile{name: screen.Name, detail: detail, icon: theme.ComputerIcon(), active: screen.Name == b.local, connected: b.online[screen.Name]}
 		if b.readOnly {
 			base.detail = b.details[screen.Name]
 			base.active = screen.Name == b.focus
-			if screen.Name == "\x00add" {
-				base.name = tr("Add device")
-				base.icon = theme.ContentAddIcon()
-			}
 			if b.onTap != nil {
 				base.tap = func() { b.onTap(screen.Name) }
 			}
@@ -80,24 +76,75 @@ type boardRenderer struct {
 }
 
 func (r *boardRenderer) Layout(size fyne.Size) {
-	minX, maxX, minY, maxY := r.board.bounds()
-	origin := fyne.NewPos((size.Width-float32(maxX-minX+1)*cellWidth)/2-float32(minX)*cellWidth+10, (size.Height-float32(maxY-minY+1)*cellHeight)/2-float32(minY)*cellHeight+8)
-	r.board.origin = origin
-	if r.board.dragging {
+	board := r.board
+	if board.dragging || len(board.tiles) == 0 {
 		return
 	}
-	for i, t := range r.board.tiles {
-		t.Resize(fyne.NewSize(170, 168))
-		s := r.board.screens[i]
-		t.Move(fyne.NewPos(origin.X+float32(s.X)*cellWidth, origin.Y+float32(s.Y)*cellHeight))
+	minX, maxX, minY, maxY := board.bounds()
+	cols := float32(float64(maxX)-float64(minX)) + 1
+	rows := float32(float64(maxY)-float64(minY)) + 1
+	width, height := max(1, size.Width-24), max(1, size.Height-16)
+	if board.readOnly && (width/cols < 125 || height/rows < 60) {
+		r.layoutCompact(width, height, size)
+		return
+	}
+	// The editor leaves room to drag a screen beyond the occupied grid.
+	padding := float32(0)
+	if !board.readOnly {
+		padding = 2
+	}
+	step := fyne.NewSize(min(258, width/(cols+padding)), min(112, height/(rows+padding)))
+	tileSize := fittedTileSize(step)
+	x := (size.Width - (cols-1)*step.Width - tileSize.Width) / 2
+	y := (size.Height - (rows-1)*step.Height - tileSize.Height) / 2
+	board.origin = fyne.NewPos(x-float32(minX)*step.Width, y-float32(minY)*step.Height)
+	board.step = step
+	for i, tile := range board.tiles {
+		screen := board.screens[i]
+		tile.Resize(tileSize)
+		tile.Move(fyne.NewPos(
+			x+float32(float64(screen.X)-float64(minX))*step.Width,
+			y+float32(float64(screen.Y)-float64(minY))*step.Height))
 	}
 }
-func (r *boardRenderer) MinSize() fyne.Size {
-	minX, maxX, minY, maxY := r.board.bounds()
-	if r.board.readOnly {
-		return fyne.NewSize(max(500, float32(maxX-minX+1)*cellWidth+24), max(190, float32(maxY-minY+1)*cellHeight+24))
+
+func (r *boardRenderer) layoutCompact(width, height float32, size fyne.Size) {
+	screens := r.board.screens
+	order := make([]int, len(screens))
+	for i := range order {
+		order[i] = i
 	}
-	return fyne.NewSize(max(660, float32(maxX-minX+1)*cellWidth+80), max(350, float32(maxY-minY+1)*cellHeight+70))
+	sort.Slice(order, func(i, j int) bool {
+		a, b := screens[order[i]], screens[order[j]]
+		if a.Y == b.Y {
+			return a.X < b.X
+		}
+		return a.Y < b.Y
+	})
+	cols := min(len(order), max(1, int(width/135)))
+	rows := (len(order) + cols - 1) / cols
+	step := fyne.NewSize(min(258, width/float32(cols)), min(112, height/float32(rows)))
+	tileSize := fittedTileSize(step)
+	y := (size.Height - float32(rows-1)*step.Height - tileSize.Height) / 2
+	for index, id := range order {
+		tile := r.board.tiles[id]
+		row, col := index/cols, index%cols
+		count := min(cols, len(order)-row*cols)
+		x := (size.Width - float32(count-1)*step.Width - tileSize.Width) / 2
+		tile.Resize(tileSize)
+		tile.Move(fyne.NewPos(x+float32(col)*step.Width, y+float32(row)*step.Height))
+	}
+}
+
+func fittedTileSize(step fyne.Size) fyne.Size {
+	return fyne.NewSize(step.Width-min(12, step.Width/5), min(88, step.Height-min(12, step.Height/5)))
+}
+
+func (r *boardRenderer) MinSize() fyne.Size {
+	if r.board.readOnly {
+		return fyne.NewSize(300, 122)
+	}
+	return fyne.NewSize(350, 290)
 }
 func (r *boardRenderer) Refresh() {
 	r.Layout(r.board.Size())
@@ -126,8 +173,8 @@ func (t *dragScreen) DragEnd() {
 	if b.readOnly {
 		return
 	}
-	x := int(math.Round(float64((t.Position().X - b.origin.X) / cellWidth)))
-	y := int(math.Round(float64((t.Position().Y - b.origin.Y) / cellHeight)))
+	x := int(math.Round(float64((t.Position().X - b.origin.X) / b.step.Width)))
+	y := int(math.Round(float64((t.Position().Y - b.origin.Y) / b.step.Height)))
 	x = max(-16, min(16, x))
 	y = max(-16, min(16, y))
 	occupied := false

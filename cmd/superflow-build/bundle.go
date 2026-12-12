@@ -1,6 +1,7 @@
 package main
 
 import (
+	"debug/macho"
 	"encoding/binary"
 	"fmt"
 	"os"
@@ -11,10 +12,49 @@ import (
 	"superflow.local/superflow/internal/version"
 )
 
+const (
+	macOSMinimum        = "14.0"
+	macOSMinimumVersion = 14 << 16 // Mach-O packs the major, minor and patch versions.
+)
+
+func validateMacOSDeployment(file *macho.File) error {
+	var minimum uint32
+	for _, load := range file.Loads {
+		raw := load.Raw()
+		switch file.ByteOrder.Uint32(raw[:4]) {
+		case 0x32: // LC_BUILD_VERSION
+			if len(raw) >= 24 && file.ByteOrder.Uint32(raw[8:12]) == 1 {
+				minimum = file.ByteOrder.Uint32(raw[12:16])
+			}
+		case 0x24: // LC_VERSION_MIN_MACOSX
+			if len(raw) >= 16 {
+				minimum = file.ByteOrder.Uint32(raw[8:12])
+			}
+		}
+	}
+	if minimum == 0 {
+		return fmt.Errorf("无法确认 Mach-O 文件的最低 macOS 版本")
+	}
+	if minimum > macOSMinimumVersion {
+		return fmt.Errorf("最低 macOS 版本为 %d.%d.%d，安装包要求支持 macOS %s",
+			minimum>>16, minimum>>8&255, minimum&255, macOSMinimum)
+	}
+	return nil
+}
+
 func bundleMac(executable, opusLibrary, opusLicense string) (string, error) {
 	return bundleMacAt("dist", executable, opusLibrary, opusLicense)
 }
 func bundleMacAt(root, executable, opusLibrary, opusLicense string, notices ...[]byte) (string, error) {
+	file, err := macho.Open(executable)
+	if err != nil {
+		return "", err
+	}
+	deploymentErr := validateMacOSDeployment(file)
+	_ = file.Close()
+	if deploymentErr != nil {
+		return "", fmt.Errorf("SuperFlow: %w", deploymentErr)
+	}
 	bundle := filepath.Join(root, "SuperFlow.app")
 	contents := filepath.Join(bundle, "Contents")
 	macos := filepath.Join(contents, "MacOS")
@@ -52,7 +92,7 @@ func bundleMacAt(root, executable, opusLibrary, opusLicense string, notices ...[
 	if err = os.MkdirAll(localized, 0755); err != nil {
 		return "", err
 	}
-	const permissionsZH = `"NSLocalNetworkUsageDescription" = "SuperFlow 与已配对的局域网设备共享声音、键鼠与剪贴板。";
+	const permissionsZH = `"NSLocalNetworkUsageDescription" = "SuperFlow 与已配对的局域网设备共享屏幕、声音、键鼠与剪贴板。";
 "NSMicrophoneUsageDescription" = "SuperFlow 仅在开启麦克风共享后采集声音，并发送给选定的设备。";
 `
 	if err = os.WriteFile(filepath.Join(localized, "InfoPlist.strings"), []byte(permissionsZH), 0644); err != nil {
@@ -70,13 +110,13 @@ func bundleMacAt(root, executable, opusLibrary, opusLicense string, notices ...[
 <key>CFBundleShortVersionString</key><string>%s</string>
 <key>CFBundleVersion</key><string>%d</string>
 <key>CFBundleIconFile</key><string>SuperFlow</string>
-<key>LSMinimumSystemVersion</key><string>14.0</string>
+<key>LSMinimumSystemVersion</key><string>%s</string>
 <key>LSUIElement</key><true/>
 <key>NSHighResolutionCapable</key><true/>
-<key>NSLocalNetworkUsageDescription</key><string>SuperFlow shares audio, input, and clipboard text with paired devices on your local network.</string>
+<key>NSLocalNetworkUsageDescription</key><string>SuperFlow shares screen content, audio, input, and clipboard text with paired devices on your local network.</string>
 <key>NSMicrophoneUsageDescription</key><string>SuperFlow captures your microphone when you enable microphone sharing and sends the audio to the selected device.</string>
 </dict></plist>
-`, version.Number, version.Build)
+`, version.Number, version.Build, macOSMinimum)
 	if err = os.WriteFile(filepath.Join(contents, "Info.plist"), []byte(plist), 0644); err != nil {
 		return "", err
 	}

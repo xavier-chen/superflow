@@ -38,15 +38,16 @@ const (
 )
 
 type linuxDriver struct {
-	mu     sync.Mutex
-	opts   Options
-	uinput *os.File
-	x11    *xgb.Conn
-	root   xproto.Window
-	w, h   int
-	grabMu sync.Mutex
-	files  []*os.File
-	remote atomic.Bool
+	mu       sync.Mutex
+	opts     Options
+	uinput   *os.File
+	x11      *xgb.Conn
+	root     xproto.Window
+	w, h     int
+	grabMu   sync.Mutex
+	xCapture *xCapture
+	files    []*os.File
+	remote   atomic.Bool
 }
 
 func ioctl(fd int, req, arg uintptr) error {
@@ -148,6 +149,9 @@ func (d *linuxDriver) setup() error {
 // Capture reads only an explicitly configured allowlist, never all input devices.
 // evdev is independent of the desktop server and works with both X11 and Wayland.
 func (d *linuxDriver) Capture(ctx context.Context, fn func(Local) bool) error {
+	if d.x11 != nil && !readableDevices(d.opts.Devices) {
+		return d.captureX11(ctx, fn)
+	}
 	if len(d.opts.Devices) == 0 {
 		return errors.New(i18n.T("Set input_devices to readable keyboard and mouse paths under /dev/input/by-id/"))
 	}
@@ -288,6 +292,19 @@ func (d *linuxDriver) Capture(ctx context.Context, fn func(Local) bool) error {
 func (d *linuxDriver) SetRemote(remote bool) error {
 	d.grabMu.Lock()
 	defer d.grabMu.Unlock()
+	if d.xCapture != nil {
+		if remote == d.remote.Load() {
+			return nil
+		}
+		if err := d.xCapture.setRemote(remote); err != nil {
+			return err
+		}
+		d.remote.Store(remote)
+		return nil
+	}
+	if remote && len(d.files) == 0 {
+		return errors.New("physical input capture is not ready")
+	}
 	value := uintptr(0)
 	if remote {
 		value = 1

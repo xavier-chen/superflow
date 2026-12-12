@@ -15,6 +15,7 @@ const MaxDatagram = 1100
 const (
 	StreamInput     byte = 1
 	StreamClipboard byte = 2
+	StreamWindow    byte = 3
 )
 const (
 	DatagramMotion byte = 1
@@ -49,6 +50,10 @@ func (e Event) Validate() error {
 	}
 	switch e.Type {
 	case "focus", "blur", "move":
+	case "focus_ack", "focus_denied":
+		if e.Epoch == 0 {
+			return errors.New("invalid focus reply")
+		}
 	case "key":
 		if e.Key < 4 || e.Key > 231 {
 			return errors.New("invalid HID key")

@@ -22,11 +22,17 @@ import (
 )
 
 type Hello struct {
-	Version int      `json:"version"`
-	ID      string   `json:"id"`
-	Name    string   `json:"name"`
-	Token   string   `json:"token,omitempty"`
-	Codecs  []string `json:"codecs,omitempty"`
+	Version       int             `json:"version"`
+	ID            string          `json:"id"`
+	Name          string          `json:"name"`
+	Token         string          `json:"token,omitempty"`
+	Codecs        []string        `json:"codecs,omitempty"`
+	Window        bool            `json:"window,omitempty"`
+	FocusAck      bool            `json:"focus_ack,omitempty"`
+	PeerInput     bool            `json:"peer_input,omitempty"`
+	ScreenPair    []config.Screen `json:"screen_pair,omitempty"`
+	WindowBrowser bool            `json:"window_browser,omitempty"`
+	WindowScopes  bool            `json:"window_scopes,omitempty"`
 }
 type Clipboard struct {
 	Text string `json:"text"`
@@ -36,6 +42,7 @@ type Handlers struct {
 	Input     func(wire.Event)
 	Clipboard func(string)
 	Datagram  func([]byte)
+	Window    func(context.Context, Hello, *quic.Stream)
 }
 
 type Session struct {
@@ -54,7 +61,7 @@ type Session struct {
 
 func Settings() *quic.Config {
 	return &quic.Config{EnableDatagrams: true, HandshakeIdleTimeout: 5 * time.Second,
-		MaxIdleTimeout: 4 * time.Second, KeepAlivePeriod: time.Second, MaxIncomingStreams: 2,
+		MaxIdleTimeout: 4 * time.Second, KeepAlivePeriod: time.Second, MaxIncomingStreams: 3,
 		MaxIncomingUniStreams: -1, InitialStreamReceiveWindow: 64 << 10, MaxStreamReceiveWindow: 2 << 20,
 		InitialConnectionReceiveWindow: 128 << 10, MaxConnectionReceiveWindow: 4 << 20,
 		Allow0RTT: false}
@@ -96,12 +103,12 @@ func ClientTLS(pin string) (*tls.Config, error) {
 		}}, nil
 }
 
-func self(c *config.Config) Hello {
+func self(c *config.Config, window bool, browser bool) Hello {
 	codecs := []string{"pcm"}
 	if audio.OpusAvailable() == nil {
 		codecs = append(codecs, "opus")
 	}
-	return Hello{Version: wire.Version, ID: c.ID, Name: c.Name, Codecs: codecs}
+	return Hello{Version: wire.Version, ID: c.ID, Name: c.Name, Codecs: codecs, Window: window, FocusAck: true, PeerInput: c.Input, WindowBrowser: browser, WindowScopes: browser}
 }
 func validate(h Hello) error {
 	id, err := hex.DecodeString(h.ID)
@@ -126,7 +133,7 @@ func makeSession(conn *quic.Conn, stream, clip *quic.Stream, peer Hello) *Sessio
 		clips: make(chan Clipboard, 1), motion: make(chan []byte, 1), audio: make(chan []byte, 8)}
 }
 
-func Accept(ctx context.Context, conn *quic.Conn, c *config.Config) (*Session, error) {
+func Accept(ctx context.Context, conn *quic.Conn, c *config.Config, windows ...bool) (*Session, error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	s, err := conn.AcceptStream(ctx)
@@ -144,7 +151,17 @@ func Accept(ctx context.Context, conn *quic.Conn, c *config.Config) (*Session, e
 	if subtle.ConstantTimeCompare([]byte(h.Token), []byte(c.Secret)) != 1 {
 		return nil, errors.New("pairing token rejected")
 	}
-	if err = wire.Write(s, self(c)); err != nil {
+	reply := self(c, len(windows) > 0 && windows[0], len(windows) > 1 && windows[1])
+	if c.AutoLayout {
+		c = c.Clone()
+		c.PlaceScreen(h.Name)
+	}
+	for _, screen := range c.Screens {
+		if screen.Name == h.Name || screen.Name == c.Name {
+			reply.ScreenPair = append(reply.ScreenPair, screen)
+		}
+	}
+	if err = wire.Write(s, reply); err != nil {
 		return nil, err
 	}
 	clip, err := conn.AcceptStream(ctx)
@@ -164,12 +181,12 @@ func Accept(ctx context.Context, conn *quic.Conn, c *config.Config) (*Session, e
 	return makeSession(conn, s, clip, h), nil
 }
 
-func Dial(ctx context.Context, c *config.Config) (*Session, error) {
+func Dial(ctx context.Context, c *config.Config, windows ...bool) (*Session, error) {
 	conn, err := dialTLS(ctx, c)
 	if err != nil {
 		return nil, err
 	}
-	return authenticateClient(ctx, conn, c)
+	return authenticateClient(ctx, conn, c, windows...)
 }
 
 func dialTLS(ctx context.Context, c *config.Config) (*quic.Conn, error) {
@@ -186,7 +203,7 @@ func dialTLS(ctx context.Context, c *config.Config) (*quic.Conn, error) {
 	return conn, nil
 }
 
-func authenticateClient(ctx context.Context, conn *quic.Conn, c *config.Config) (*Session, error) {
+func authenticateClient(ctx context.Context, conn *quic.Conn, c *config.Config, windows ...bool) (*Session, error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	ok := false
@@ -200,7 +217,7 @@ func authenticateClient(ctx context.Context, conn *quic.Conn, c *config.Config) 
 		return nil, err
 	}
 	_ = s.SetDeadline(time.Now().Add(5 * time.Second))
-	h := self(c)
+	h := self(c, len(windows) > 0 && windows[0], len(windows) > 1 && windows[1])
 	h.Token = c.Secret
 	if err = wire.Write(s, h); err != nil {
 		return nil, err
@@ -226,10 +243,33 @@ func authenticateClient(ctx context.Context, conn *quic.Conn, c *config.Config) 
 	return makeSession(conn, s, clip, peer), nil
 }
 
+func (s *Session) RequiresFocusAck() bool { return s.Peer.FocusAck }
+
 func (s *Session) Context() context.Context         { return s.conn.Context() }
 func (s *Session) RemoteAddr() string               { return s.conn.RemoteAddr().String() }
 func (s *Session) Statistics() quic.ConnectionStats { return s.conn.ConnectionStats() }
 func (s *Session) Close()                           { s.once.Do(func() { _ = s.conn.CloseWithError(0, "session closed") }) }
+
+// OpenWindow adds a lane to an already authenticated connection. The reverse
+// direction carries viewport and input changes while video is being sent.
+func (s *Session) OpenWindow(ctx context.Context) (*quic.Stream, error) {
+	if !s.Peer.Window {
+		return nil, errors.New("the peer does not support screen sharing")
+	}
+	stream, err := s.conn.OpenStreamSync(ctx)
+	if err != nil {
+		return nil, err
+	}
+	stream.SetPriority(7, true)
+	_ = stream.SetWriteDeadline(time.Now().Add(3 * time.Second))
+	if _, err := stream.Write([]byte{wire.StreamWindow}); err != nil {
+		stream.CancelRead(1)
+		stream.CancelWrite(1)
+		return nil, err
+	}
+	_ = stream.SetWriteDeadline(time.Time{})
+	return stream, nil
+}
 
 // Never block a native input callback. Queue overflow fails closed to local control.
 func (s *Session) SendInput(e wire.Event) bool {
@@ -304,7 +344,7 @@ func (s *Session) Run(ctx context.Context, h Handlers) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var wg sync.WaitGroup
-	errs := make(chan error, 6)
+	errs := make(chan error, 7)
 	run := func(f func() error) {
 		wg.Add(1)
 		go func() {
@@ -316,6 +356,24 @@ func (s *Session) Run(ctx context.Context, h Handlers) error {
 			}
 		}()
 	}
+	run(func() error {
+		for {
+			stream, err := s.conn.AcceptStream(ctx)
+			if err != nil {
+				return err
+			}
+			_ = stream.SetReadDeadline(time.Now().Add(3 * time.Second))
+			var marker [1]byte
+			_, err = io.ReadFull(stream, marker[:])
+			_ = stream.SetReadDeadline(time.Time{})
+			if err == nil && marker[0] == wire.StreamWindow && h.Window != nil && s.Peer.Window {
+				stream.SetPriority(1, false)
+				h.Window(ctx, s.Peer, stream)
+			}
+			stream.CancelRead(0)
+			_ = stream.Close()
+		}
+	})
 	run(func() error {
 		for {
 			var e wire.Event

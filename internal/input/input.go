@@ -29,6 +29,13 @@ type Driver interface {
 	Inject(wire.Event) error
 	Close() error
 }
+
+// pressedState lets capture recover when a release never reaches the event tap.
+type pressedState interface {
+	KeyPressed(uint16) bool
+	ButtonPressed(uint8) bool
+}
+
 type Sink interface {
 	SendInput(wire.Event) bool
 	SendMotion(wire.Event)
@@ -83,6 +90,9 @@ func (r *Receiver) Apply(e wire.Event) error {
 		r.epoch = e.Epoch
 		r.seq = 0
 		r.focused = true
+		if target, ok := r.driver.(interface{ RestoreCursor() }); ok {
+			target.RestoreCursor()
+		}
 		return r.driver.Inject(wire.Event{Type: "move", X: e.X, Y: e.Y})
 	}
 	if !r.focused || e.Epoch != r.epoch {
@@ -126,6 +136,13 @@ func (r *Receiver) Apply(e wire.Event) error {
 	return r.driver.Inject(e)
 }
 
+type handoff struct {
+	name  string
+	epoch uint64
+	x, y  float64
+	timer *time.Timer
+}
+
 type Router struct {
 	mu            sync.Mutex
 	local, active string
@@ -135,6 +152,9 @@ type Router struct {
 	keys          map[uint16]bool
 	buttons       map[uint8]bool
 	epoch, seq    uint64
+	nextEpoch     uint64
+	pending       *handoff
+	incoming      string
 	x, y          float64
 	cooldown      time.Time
 	onChange      func(string)
@@ -156,15 +176,18 @@ func (r *Router) Remove(name string) {
 	if r.active == name {
 		r.switchTo(r.local, .5, .5)
 	}
+	if r.pending != nil && r.pending.name == name {
+		r.cancelHandoff()
+	}
+	if r.incoming == name {
+		r.incoming = ""
+	}
 	delete(r.peers, name)
 }
 func (r *Router) Local() { r.mu.Lock(); defer r.mu.Unlock(); r.switchTo(r.local, .5, .5) }
 func (r *Router) Select(name string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if len(r.buttons) > 0 {
-		return errors.New(i18n.T("Release the mouse buttons first"))
-	}
 	if name != r.local {
 		if r.peers[name] == nil {
 			return errors.New(i18n.T("The target device is offline"))
@@ -179,23 +202,108 @@ func (r *Router) Select(name string) error {
 		if !found {
 			return errors.New(i18n.T("Add the target to the screen layout first"))
 		}
+		r.reconcilePressed()
+		if len(r.buttons) > 0 {
+			return errors.New(i18n.T("Release the mouse buttons first"))
+		}
 	}
 	r.switchTo(name, .5, .5)
-	if r.active != name {
+	if r.active != name && (r.pending == nil || r.pending.name != name) {
 		return errors.New(i18n.T("Could not switch devices. Check input permissions."))
 	}
 	return nil
 }
 func (r *Router) switchTo(name string, x, y float64) {
+	if name != r.local && r.incoming != "" {
+		return
+	}
+	if r.pending != nil && r.pending.name == name {
+		return
+	}
+	r.cancelHandoff()
 	if name == r.active {
 		return
 	}
-	if name != r.local && r.peers[name] == nil {
+	sink := r.peers[name]
+	if name != r.local && sink == nil {
 		return
 	}
+	r.nextEpoch++
+	epoch := r.nextEpoch
+	if peer, ok := sink.(interface{ RequiresFocusAck() bool }); ok && peer.RequiresFocusAck() {
+		h := &handoff{name: name, epoch: epoch, x: clamp(x), y: clamp(y)}
+		if !sink.SendInput(wire.Event{Type: "focus", Epoch: epoch, X: h.x, Y: h.y}) {
+			return
+		}
+		r.pending = h
+		h.timer = time.AfterFunc(750*time.Millisecond, func() {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			if r.pending == h {
+				r.cancelHandoff()
+			}
+		})
+		return
+	}
+	r.commitHandoff(name, epoch, x, y, false)
+}
+
+func (r *Router) cancelHandoff() {
+	if h := r.pending; h != nil {
+		h.timer.Stop()
+		r.pending = nil
+		if sink := r.peers[h.name]; sink != nil {
+			sink.SendInput(wire.Event{Type: "blur", Epoch: h.epoch})
+		}
+	}
+}
+
+func (r *Router) ConfirmHandoff(name string, epoch uint64, accepted bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	h := r.pending
+	if h == nil || h.name != name || h.epoch != epoch {
+		return
+	}
+	if !accepted || len(r.buttons) != 0 {
+		r.cancelHandoff()
+		return
+	}
+	h.timer.Stop()
+	r.pending = nil
+	if !r.commitHandoff(name, epoch, h.x, h.y, true) {
+		if sink := r.peers[name]; sink != nil {
+			sink.SendInput(wire.Event{Type: "blur", Epoch: epoch})
+		}
+	}
+}
+
+// AcceptInbound serializes receive-side focus with local edge handoffs.
+func (r *Router) AcceptInbound(name string, apply func() error) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.active != r.local || r.pending != nil || r.incoming != "" && r.incoming != name {
+		return false, nil
+	}
+	if err := apply(); err != nil {
+		return false, err
+	}
+	r.incoming = name
+	return true, nil
+}
+
+func (r *Router) ReleaseInbound(name string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.incoming == name {
+		r.incoming = ""
+	}
+}
+
+func (r *Router) commitHandoff(name string, epoch uint64, x, y float64, acknowledged bool) bool {
 	if driver, ok := r.driver.(interface{ SetRemote(bool) error }); ok {
 		if err := driver.SetRemote(name != r.local); err != nil {
-			return
+			return false
 		}
 	}
 	if s := r.peers[r.active]; s != nil {
@@ -207,14 +315,14 @@ func (r *Router) switchTo(name string, x, y float64) {
 			_ = r.driver.Inject(wire.Event{Type: "key", Key: k})
 		}
 	}
-	r.epoch++
+	r.epoch = epoch
 	r.seq = 0
 	r.x = clamp(x)
 	r.y = clamp(y)
 	r.active = name
 	r.cooldown = time.Now().Add(350 * time.Millisecond)
 	if s := r.peers[name]; s != nil {
-		if !s.SendInput(wire.Event{Type: "focus", Epoch: r.epoch, X: r.x, Y: r.y}) {
+		if !acknowledged && !s.SendInput(wire.Event{Type: "focus", Epoch: r.epoch, X: r.x, Y: r.y}) {
 			r.active = r.local
 			if driver, ok := r.driver.(interface{ SetRemote(bool) error }); ok {
 				_ = driver.SetRemote(false)
@@ -226,8 +334,33 @@ func (r *Router) switchTo(name string, x, y float64) {
 	if r.onChange != nil {
 		r.onChange(r.active)
 	}
+	return r.active == name
 }
 func clamp(v float64) float64 { return math.Max(0, math.Min(1, v)) }
+
+func (r *Router) reconcilePressed() {
+	state, ok := r.driver.(pressedState)
+	if !ok {
+		return
+	}
+	for k := range r.keys {
+		if !state.KeyPressed(k) {
+			delete(r.keys, k)
+			if r.active != r.local {
+				r.forward(wire.Event{Type: "key", Key: k})
+			}
+		}
+	}
+	for b := range r.buttons {
+		if !state.ButtonPressed(b) {
+			delete(r.buttons, b)
+			if r.active != r.local {
+				r.forward(wire.Event{Type: "button", Button: b})
+			}
+		}
+	}
+}
+
 func (r *Router) neighbor(dx, dy int) string {
 	var cur *config.Screen
 	for i := range r.screens {
@@ -304,7 +437,9 @@ func (r *Router) Handle(l Local) bool {
 			r.x = e.X
 			r.y = e.Y
 		}
-		if time.Now().After(r.cooldown) && len(r.buttons) == 0 && len(r.keys) == 0 {
+		r.x = clamp(r.x)
+		r.y = clamp(r.y)
+		if time.Now().After(r.cooldown) {
 			dx, dy := 0, 0
 			x, y := r.x, r.y
 			if r.x >= .999 && l.DeltaX > 0 {
@@ -320,16 +455,24 @@ func (r *Router) Handle(l Local) bool {
 				dy = -1
 				y = .998
 			}
-			if name := r.neighbor(dx, dy); (dx != 0 || dy != 0) && name != "" {
-				r.switchTo(name, x, y)
+			if dx != 0 || dy != 0 {
+				if name := r.neighbor(dx, dy); name != "" {
+					active := r.active
+					r.reconcilePressed()
+					if r.active == active && len(r.buttons) == 0 && len(r.keys) == 0 {
+						r.switchTo(name, x, y)
+					}
+				}
 			}
 		}
-		r.x = clamp(r.x)
-		r.y = clamp(r.y)
 	}
 	if r.active == r.local {
 		return wasRemote
 	}
+	return r.forward(e)
+}
+
+func (r *Router) forward(e wire.Event) bool {
 	s := r.peers[r.active]
 	if s == nil {
 		r.switchTo(r.local, .5, .5)
