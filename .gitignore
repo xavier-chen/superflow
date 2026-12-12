@@ -9,5 +9,6 @@ __pycache__/
 /superflow
 /superflow.exe
 /coverage.out
+/rust/target/
 /Haru/
 /docs/THINKCENTRE.md

@@ -1,0 +1,194 @@
+// Package interop exercises the real Go transport against the Rust preview
+// using temporary, loopback-only identities and no system input capture.
+package interop
+
+import (
+	"bufio"
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/quic-go/quic-go"
+	"superflow.local/superflow/internal/config"
+	"superflow.local/superflow/internal/transport"
+	"superflow.local/superflow/internal/wire"
+)
+
+func TestRustGoInputInterop(t *testing.T) {
+	binary := os.Getenv("SUPERFLOW_RUST_BINARY")
+	if binary == "" {
+		t.Skip("set SUPERFLOW_RUST_BINARY to the built Rust preview")
+	}
+	for _, rustHub := range []bool{true, false} {
+		name := "Rust node"
+		if rustHub {
+			name = "Rust hub"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			hub, err := config.New("hub", "Desk")
+			if err != nil {
+				t.Fatal(err)
+			}
+			hub.Listen = "127.0.0.1:0"
+			hub.Screens = []config.Screen{{Name: "Desk", X: -3, Y: 2}, {Name: "Laptop", X: -2, Y: 2}}
+			node, err := config.New("node", "Laptop")
+			if err != nil {
+				t.Fatal(err)
+			}
+			code, err := hub.Code()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var peer *transport.Session
+			var logs <-chan string
+			if rustHub {
+				logs = startRust(t, ctx, binary, hub, "Laptop")
+				address := expectLog(t, ctx, logs, "Rust input hub listening on ")
+				if err := node.Pair(code, address); err != nil {
+					t.Fatal(err)
+				}
+				wrongPin := node.Clone()
+				wrongPin.Pin = strings.Repeat("0", 64)
+				expectRejected(t, ctx, wrongPin)
+				wrongToken := node.Clone()
+				wrongToken.Secret = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+				expectRejected(t, ctx, wrongToken)
+				peer, err = transport.Dial(ctx, node)
+				if err == nil && (len(peer.Peer.ScreenPair) != 2 || peer.Peer.ScreenPair[1] != hub.Screens[1]) {
+					t.Fatalf("Rust hub changed the saved layout: %+v", peer.Peer.ScreenPair)
+				}
+			} else {
+				cert, err := transport.ServerTLS(hub)
+				if err != nil {
+					t.Fatal(err)
+				}
+				// Explicit socket ownership also verifies that the fixture never
+				// leaves a listening port behind after a failed assertion.
+				listener, err := quic.ListenAddr(hub.Listen, cert, transport.Settings())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer listener.Close()
+				if err := node.Pair(code, listener.Addr().String()); err != nil {
+					t.Fatal(err)
+				}
+				logs = startRust(t, ctx, binary, node, "Desk")
+				connection, acceptErr := listener.Accept(ctx)
+				if acceptErr != nil {
+					t.Fatal(acceptErr)
+				}
+				peer, err = transport.Accept(ctx, connection, hub)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer peer.Close()
+			layout := expectLog(t, ctx, logs, "peer connected: ")
+			if !strings.Contains(layout, "Desk (-3, 2), Laptop (-2, 2)") {
+				t.Fatalf("did not retain the paired coordinates: %s", layout)
+			}
+			events := make(chan wire.Event, 8)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				_ = peer.Run(ctx, transport.Handlers{Input: func(e wire.Event) { events <- e }})
+			}()
+			defer func() { peer.Close(); <-done }()
+			if !peer.SendInput(wire.Event{Type: "focus", Epoch: 1, X: .998, Y: .4}) {
+				t.Fatal("could not send focus")
+			}
+			select {
+			case e := <-events:
+				if e.Type != "focus_ack" || e.Epoch != 1 {
+					t.Fatalf("unexpected focus reply: %+v", e)
+				}
+			case <-ctx.Done():
+				t.Fatal("Rust did not acknowledge focus")
+			}
+			for seq, shift := range []struct {
+				key  uint16
+				down bool
+			}{{225, true}, {229, true}, {225, false}} {
+				if !peer.SendInput(wire.Event{Type: "key", Epoch: 1, Sequence: uint64(seq + 1), Key: shift.key, Down: shift.down, X: .998, Y: .4}) {
+					t.Fatal("could not send Shift")
+				}
+			}
+			expectLog(t, ctx, logs, "probe left Shift down")
+			expectLog(t, ctx, logs, "probe right Shift down")
+			expectLog(t, ctx, logs, "probe left Shift up")
+			peer.SendMotion(wire.Event{Type: "move", Epoch: 1, Sequence: 4, X: .9, Y: .4})
+			peer.Close()
+			expectLog(t, ctx, logs, "probe released 1 held keys")
+		})
+	}
+}
+
+func expectRejected(t *testing.T, ctx context.Context, profile *config.Config) {
+	t.Helper()
+	peer, err := transport.Dial(ctx, profile)
+	if err == nil {
+		peer.Close()
+		t.Fatal("the Rust hub accepted an invalid pairing")
+	}
+}
+
+func startRust(t *testing.T, ctx context.Context, binary string, cfg *config.Config, peer string) <-chan string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "v2.json")
+	if err := config.Save(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	command := exec.CommandContext(ctx, binary, "--config", path, "--probe", "--diagnostics", "--peer", peer)
+	output, err := command.StderrPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	logs := make(chan string, 32)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer close(logs)
+		scanner := bufio.NewScanner(output)
+		for scanner.Scan() {
+			select {
+			case logs <- scanner.Text():
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		_ = command.Process.Signal(os.Interrupt)
+		<-done
+		_ = command.Wait()
+	})
+	return logs
+}
+
+func expectLog(t *testing.T, ctx context.Context, logs <-chan string, prefix string) string {
+	t.Helper()
+	for {
+		select {
+		case line, open := <-logs:
+			if !open {
+				t.Fatalf("Rust exited before %q", prefix)
+			}
+			t.Log(line)
+			if strings.HasPrefix(line, prefix) {
+				return strings.TrimPrefix(line, prefix)
+			}
+		case <-ctx.Done():
+			t.Fatalf("Rust did not report %q: %v", prefix, ctx.Err())
+		}
+	}
+}
