@@ -86,6 +86,9 @@ pub fn cli() -> Result<bool> {
             )
             .await?;
             let (kind, data) = read_part(&mut receive, Duration::from_secs(45)).await?;
+            if kind == STATUS {
+                return Err(remote_status(&data));
+            }
             ensure!(
                 kind == OFFER,
                 "the paired desktop declined the selected source"
@@ -130,6 +133,9 @@ async fn browse(
         send_json(&mut send, BROWSE, &kind).await?;
     }
     let (part, body) = read_part(&mut receive, Duration::from_secs(12)).await?;
+    if part == STATUS {
+        return Err(remote_status(&body));
+    }
     ensure!(
         part == TARGETS,
         "the paired desktop could not list shared sources"
@@ -148,6 +154,18 @@ async fn browse(
         "invalid shared window list"
     );
     Ok((connection, send, receive, targets))
+}
+
+fn remote_status(body: &[u8]) -> anyhow::Error {
+    let status = serde_json::from_slice::<String>(body).unwrap_or_default();
+    let message = match status.as_str() {
+        "permission" => "Allow SuperFlow in Screen & System Audio Recording on the remote Mac.",
+        "busy" => "The remote device is already sharing a window or display.",
+        "closed" => "The selected window or display is no longer available.",
+        "unavailable" => "Screen sharing is unavailable on the paired device.",
+        _ => "The paired desktop declined the selected source.",
+    };
+    anyhow!("{message}")
 }
 
 #[derive(Clone, Serialize)]

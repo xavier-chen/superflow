@@ -1,3 +1,7 @@
+#[cfg(target_os = "macos")]
+use super::mac_capture as platform;
+#[cfg(target_os = "linux")]
+use super::x11 as platform;
 use super::*;
 use anyhow::bail;
 use quinn::Connection;
@@ -14,9 +18,9 @@ pub struct Service {
 
 impl Service {
     pub fn new(enabled: bool, input: bool) -> Option<Self> {
-        (enabled && x11::available()).then(|| Self {
+        (enabled && platform::available()).then(|| Self {
             capture: Arc::new(Semaphore::new(1)),
-            input,
+            input: input && platform::can_control(),
         })
     }
 
@@ -47,6 +51,9 @@ impl Service {
         if part != BROWSE {
             return send_status(&mut send, "unavailable").await;
         }
+        if !platform::permitted() {
+            return send_status(&mut send, "permission").await;
+        }
         let kind = match serde_json::from_slice::<serde_json::Value>(&body)? {
             serde_json::Value::Bool(true) => TargetKind::All,
             serde_json::Value::String(kind) if kind == "window" => TargetKind::Window,
@@ -56,10 +63,10 @@ impl Service {
         let Ok(permit) = self.capture.clone().try_acquire_owned() else {
             return send_status(&mut send, "busy").await;
         };
-        self.share_x11(kind, send, receive, permit).await
+        self.share_source(kind, send, receive, permit).await
     }
 
-    async fn share_x11(
+    async fn share_source(
         &self,
         kind: TargetKind,
         mut send: SendStream,
@@ -69,7 +76,7 @@ impl Service {
         use std::sync::Mutex;
         use tokio::{sync::watch, task::spawn_blocking};
 
-        let (source, targets) = match spawn_blocking(move || x11::Desktop::list(kind)).await? {
+        let (source, targets) = match spawn_blocking(move || platform::Desktop::list(kind)).await? {
             Ok(desktop) => desktop,
             Err(_) => return send_status(&mut send, "unavailable").await,
         };
@@ -111,11 +118,11 @@ impl Service {
             return Ok(());
         };
         let (view, mut viewport) = watch::channel(initial);
-        let (display, displayed) = watch::channel::<Option<(u64, x11::Bounds)>>(None);
+        let (display, displayed) = watch::channel::<Option<(u64, platform::Bounds)>>(None);
         let source = Arc::new(Mutex::new(source));
         if offer.control {
             let source = source.clone();
-            spawn_blocking(move || source.lock().expect("X11 capture").activate()).await??;
+            spawn_blocking(move || source.lock().expect("shared source").activate()).await??;
         }
         let input = async {
             loop {
@@ -126,14 +133,14 @@ impl Service {
                         if *view.borrow() != viewport {
                             display.send_replace(None);
                             let source = source.clone();
-                            spawn_blocking(move || source.lock().expect("X11 capture").release())
+                            spawn_blocking(move || source.lock().expect("shared source").release())
                                 .await?;
                             view.send_replace(viewport);
                         }
                     }
                     "release" => {
                         let source = source.clone();
-                        spawn_blocking(move || source.lock().expect("X11 capture").release())
+                        spawn_blocking(move || source.lock().expect("shared source").release())
                             .await?;
                     }
                     "input" if offer.control => {
@@ -144,7 +151,7 @@ impl Service {
                             let event = command.input.expect("validated input");
                             let source = source.clone();
                             spawn_blocking(move || {
-                                source.lock().expect("X11 capture").inject(event, bounds)
+                                source.lock().expect("shared source").inject(event, bounds)
                             })
                             .await??;
                         }
@@ -169,14 +176,14 @@ impl Service {
                 let viewport_changed = previous_view.replace(view) != Some(view);
                 let resize = offer.resize && !view.native && viewport_changed;
                 let result = spawn_blocking(move || {
-                    let mut source = next.lock().expect("X11 capture");
+                    let mut source = next.lock().expect("shared source");
                     if resize {
                         source.resize(view.width, view.height)?;
                     }
                     source.frame(view, offer.control)
                 })
                 .await??;
-                let Some(x11::VideoFrame {
+                let Some(platform::VideoFrame {
                     size,
                     picture,
                     bounds,

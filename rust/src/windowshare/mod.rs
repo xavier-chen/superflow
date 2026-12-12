@@ -1,9 +1,9 @@
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::wire::{Event, Kind};
 use anyhow::{Context, Result, ensure};
 use quinn::{RecvStream, SendStream};
 use serde::{Deserialize, Serialize};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use serde::{Deserializer, de};
 use std::time::Duration;
 use tokio::{io::AsyncReadExt, time};
@@ -11,15 +11,19 @@ use tokio::{io::AsyncReadExt, time};
 mod decoder;
 mod viewer;
 pub use viewer::cli;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod encoder;
+#[cfg(target_os = "macos")]
+mod mac_capture;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod sender;
 #[cfg(target_os = "linux")]
 mod x11;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use sender::Service;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod unsupported;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub use unsupported::Service;
 
 const STREAM: u8 = 3;
@@ -36,7 +40,7 @@ const MAX_SIDE: u32 = 4096;
 const MAX_PIXELS: u32 = 3840 * 2160;
 
 #[derive(Clone, Copy)]
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 enum TargetKind {
     All,
     Window,
@@ -50,7 +54,7 @@ struct SourceInfo {
     id: u32,
     title: String,
     whole: bool,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[serde(skip)]
     pid: Option<u32>,
 }
@@ -96,7 +100,7 @@ struct Viewport {
 }
 
 impl Viewport {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn valid(self) -> bool {
         (64..=8192).contains(&self.width)
             && (64..=8192).contains(&self.height)
@@ -104,7 +108,7 @@ impl Viewport {
             && (64..=16384).contains(&self.pixel_height)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn fit(self, width: u16, height: u16) -> (u32, u32) {
         let (w, h) = (f64::from(width), f64::from(height));
         let mut scale = 1.0_f64;
@@ -124,7 +128,7 @@ impl Viewport {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct Command {
@@ -137,7 +141,7 @@ struct Command {
     input: Option<Event>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn window_input<'de, D: Deserializer<'de>>(decoder: D) -> Result<Option<Event>, D::Error> {
     let input = Option::<serde_json::Value>::deserialize(decoder)?;
     input
@@ -146,7 +150,7 @@ fn window_input<'de, D: Deserializer<'de>>(decoder: D) -> Result<Option<Event>, 
         .transpose()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn read_command(stream: &mut RecvStream, timeout: Duration) -> Result<Command> {
     let (part, body) = read_part(stream, timeout).await?;
     ensure!(part == COMMAND, "expected screen sharing command");
@@ -224,7 +228,7 @@ async fn send_json<T: Serialize>(stream: &mut SendStream, kind: u8, value: &T) -
     write_part(stream, kind, &serde_json::to_vec(value)?).await
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn send_status(stream: &mut SendStream, status: &str) -> Result<()> {
     send_json(stream, STATUS, &status).await?;
     stream.finish()?;

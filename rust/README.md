@@ -7,6 +7,9 @@ On Linux X11, the Rust preview can send a window or a display to a paired
 Go viewer over H.264. It supports viewport matching, resizing an application
 window, and controlling the shared source. The Rust viewer can open windows
 or displays from a paired Go or Rust hub.
+On macOS 14 or later, the Rust preview can send a window or display using
+ScreenCaptureKit. The macOS sender supports viewing and requires Screen &
+System Audio Recording permission for the application.
 
 ## Create a workspace
 
