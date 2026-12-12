@@ -390,7 +390,7 @@ pub fn cli() -> Result<bool> {
     };
     if command == "version" {
         ensure!(args.next().is_none(), "version takes no arguments");
-        println!("SuperFlow Rust preview {}", env!("CARGO_PKG_VERSION"));
+        println!("SuperFlow {}", env!("CARGO_PKG_VERSION"));
         return Ok(true);
     }
     if command == "discover" {
@@ -446,7 +446,7 @@ pub fn cli() -> Result<bool> {
         "doctor" => {
             let profile = load_compatible(&path)?;
             println!(
-                "SuperFlow Rust preview {}\nPlatform: {}/{}\nProfile: {}\nDevice: {} ({:?})\nKeyboard and mouse: {}\nClipboard: {}\nOpus: built in",
+                "SuperFlow {}\nPlatform: {}/{}\nProfile: {}\nDevice: {} ({:?})\nKeyboard and mouse: {}\nClipboard: {}\nOpus: built in",
                 env!("CARGO_PKG_VERSION"),
                 env::consts::OS,
                 env::consts::ARCH,

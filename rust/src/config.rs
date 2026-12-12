@@ -113,7 +113,7 @@ impl Profile {
     }
 
     pub fn validate(&self) -> Result<()> {
-        ensure!(self.version == 2, "the preview requires a v2 Go profile");
+        ensure!(self.version == 2, "SuperFlow requires a v2 profile");
         ensure!(
             valid_id(&self.id) && valid_name(&self.name),
             "invalid local identity"

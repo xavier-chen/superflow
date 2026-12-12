@@ -3,8 +3,8 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleIdentifier</key><string>io.github.xavier-chen.superflow.rust-preview</string>
-    <key>CFBundleName</key><string>SuperFlow Rust Preview</string>
-    <key>CFBundleDisplayName</key><string>SuperFlow Rust Preview</string>
+    <key>CFBundleName</key><string>SuperFlow</string>
+    <key>CFBundleDisplayName</key><string>SuperFlow</string>
     <key>CFBundleDevelopmentRegion</key><string>en</string>
     <key>CFBundleExecutable</key><string>superflow-rust</string>
     <key>CFBundlePackageType</key><string>APPL</string>

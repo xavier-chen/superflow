@@ -1,17 +1,18 @@
-SuperFlow Rust Preview
+SuperFlow
 
 Extract the archive and open the application. To keep it in the current
 user's applications, open Settings and select Install for this user.
 On Linux, the equivalent command is ./superflow-rust install.
 
 Create a workspace on your first device and copy its invitation. On the
-second device, choose Join and paste that invitation. The preview can also
-read the existing SuperFlow v2 configuration for paired devices.
+second device, choose Join and paste that invitation. If you're upgrading
+from the Go version, quit the old app first. SuperFlow reads existing v2
+profiles and preserves paired devices and screen layouts.
 
-SuperFlow Rust 预览版
+SuperFlow
 
 解压后打开应用。在设置中选择「安装到当前用户」即可添加应用入口。
 在 Linux 上也可运行 ./superflow-rust install。
 
 在第一台设备上创建工作空间并复制邀请，再在另一台设备上选择加入并粘贴邀请。
-预览版也可以读取已有 SuperFlow v2 配置和配对记录。
+从 Go 版升级时，请先退出旧应用。SuperFlow 会读取已有 v2 配置，保留配对记录和屏幕布局。

@@ -79,7 +79,7 @@ fn args() -> Result<Option<Args>> {
             Some("--parent-watch") => parent_watch = true,
             Some("help" | "--help" | "-h") => {
                 println!(
-                    "SuperFlow Rust preview\n\
+                    "SuperFlow\n\
                     superflow-rust run [--config PATH] [--peer NAME] [--no-input] [--no-clipboard]\n\
                     superflow-rust ui [--config PATH] [--background]\n\
                     superflow-rust install [--config PATH]\n\
@@ -438,7 +438,7 @@ fn run_native(
     _: bool,
     _: oneshot::Sender<()>,
 ) -> Result<()> {
-    bail!("this Rust preview supports macOS, Linux X11, and Windows input")
+    bail!("keyboard and mouse sharing is unavailable on this platform")
 }
 
 fn main() -> std::process::ExitCode {
@@ -458,7 +458,7 @@ fn main() -> std::process::ExitCode {
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("SuperFlow Rust preview: {err:#}");
+            eprintln!("SuperFlow: {err:#}");
             std::process::ExitCode::FAILURE
         }
     }

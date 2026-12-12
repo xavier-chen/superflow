@@ -513,7 +513,7 @@ pub fn run(
 ) -> Result<()> {
     ensure!(
         input_permitted(),
-        "SuperFlow needs Accessibility and Input Monitoring to run the Mac preview"
+        "SuperFlow needs Accessibility and Input Monitoring for keyboard and mouse sharing"
     );
     let mut state = Box::new(TapState {
         input: input.clone(),

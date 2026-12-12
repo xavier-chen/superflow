@@ -11,7 +11,7 @@ use std::{
 use std::io::Write as _;
 #[cfg(not(target_os = "windows"))]
 const APP_ID: &str = "io.github.xavier-chen.superflow.rust-preview";
-const NAME: &str = "SuperFlow Rust Preview";
+const NAME: &str = "SuperFlow";
 
 pub fn cli() -> Result<bool> {
     let mut args = env::args_os().skip(1);
@@ -93,11 +93,15 @@ fn locations() -> Result<Locations> {
     #[cfg(target_os = "macos")]
     {
         let home = variable("HOME")?;
+        let applications = home.join("Applications");
+        let previous = applications.join("SuperFlow Rust Preview.app");
+        let bundle = if previous.is_dir() {
+            previous
+        } else {
+            applications.join(format!("{NAME}.app"))
+        };
         Ok(Locations {
-            executable: home
-                .join("Applications")
-                .join(format!("{NAME}.app"))
-                .join("Contents/MacOS/superflow-rust"),
+            executable: bundle.join("Contents/MacOS/superflow-rust"),
             autostart: home
                 .join("Library/LaunchAgents")
                 .join(format!("{APP_ID}.plist")),
@@ -210,7 +214,7 @@ fn install_files(executable: &Path, target: &Locations) -> Result<()> {
             .ancestors()
             .nth(3)
             .filter(|path| path.extension().is_some_and(|ext| ext == "app"))
-            .context("install from a packaged SuperFlow Rust Preview.app")
+            .context("install from a packaged SuperFlow.app")
     }
     let source = bundle(executable)?;
     let destination = bundle(&target.executable)?;
@@ -227,7 +231,7 @@ fn install_files(executable: &Path, target: &Locations) -> Result<()> {
         .context("missing Applications folder")?;
     fs::create_dir_all(parent)?;
     let staging = tempfile::Builder::new()
-        .prefix(".superflow-preview-")
+        .prefix(".superflow-install-")
         .tempdir_in(parent)?;
     let next = staging.path().join("incoming.app");
     copy_bundle(source, &next)?;

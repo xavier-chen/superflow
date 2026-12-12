@@ -167,7 +167,7 @@ impl Engine {
             } else if let Some(name) = line.strip_prefix("peer disconnected: ") {
                 self.peers.remove(name);
                 self.stats.remove(name);
-            } else if let Some(message) = line.strip_prefix("SuperFlow Rust preview: ") {
+            } else if let Some(message) = line.strip_prefix("SuperFlow: ") {
                 self.last_error = Some(message.to_owned());
             } else if let Some(message) = line.strip_prefix("input unavailable: ") {
                 self.input_warning = Some(message.to_owned());

@@ -12,7 +12,7 @@ use std::{
 mod x11_runtime;
 
 const ICON: &[u8] = include_bytes!("../../docs/assets/app-icon.png");
-const APP: &str = "SuperFlow Rust Preview.app";
+const APP: &str = "SuperFlow.app";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const ROOT: &str = env!("CARGO_MANIFEST_DIR");
 
@@ -40,7 +40,7 @@ fn main() -> Result<()> {
     validate_binary(&binary, architecture, platform)?;
     fs::create_dir_all(&output)?;
     let output = fs::canonicalize(output)?;
-    let base = format!("SuperFlow-Rust-Preview-{VERSION}-{platform}-{architecture}");
+    let base = format!("SuperFlow-{VERSION}-{platform}-{architecture}");
     let filename = format!("{base}.{extension}");
     let stage = tempfile::Builder::new()
         .prefix(".superflow-package-")
@@ -263,7 +263,7 @@ fn write_notices(target: &str, path: &Path) -> Result<()> {
     let mut output = BufWriter::new(fs::File::create(path)?);
     writeln!(
         output,
-        "SuperFlow Rust Preview {VERSION}\nThird-party packages for {target}\n"
+        "SuperFlow {VERSION}\nThird-party packages for {target}\n"
     )?;
     write!(
         output,

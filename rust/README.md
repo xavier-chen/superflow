@@ -1,26 +1,26 @@
-# SuperFlow Rust preview
+# SuperFlow Rust developer guide
 
-The Rust preview exchanges keyboard, mouse, clipboard text, system audio, and
+The Rust implementation exchanges keyboard, mouse, clipboard text, system audio, and
 microphone audio with the v2 Go build. It has native input and audio backends
 for macOS, Linux X11, and Windows. Windows currently has build coverage.
-On Linux X11, the Rust preview can send a window or a display to a paired
+On Linux X11, SuperFlow can send a window or a display to a paired
 Go viewer over H.264. It supports viewport matching, resizing an application
 window, and controlling the shared source. The Rust viewer can open windows
 or displays from a paired Go or Rust hub.
-On macOS 14.2 or later, the Rust preview can send a window or display using
+On macOS 14.2 or later, SuperFlow can send a window or display using
 ScreenCaptureKit. Capturing requires Screen & System Audio Recording
 permission. Accessibility permission enables input to the focused source
 and resizing for application windows. The Mac uses VideoToolbox for H.264
 encoding and decoding, with a built-in software fallback. [Apple VideoToolbox](https://developer.apple.com/documentation/videotoolbox/vtcompressionsession-api-collection)
 
-## Desktop preview
+## Desktop app
 
 ```sh
 cargo build --locked --release --features desktop --manifest-path rust/Cargo.toml
 rust/target/release/superflow-rust ui
 ```
 
-The desktop preview can create or join a workspace, manage devices and audio
+The desktop app can create or join a workspace, manage devices and audio
 routes, and follow the system language or use English or Simplified Chinese.
 It inherits the existing Go desktop language and reconnect preference on
 first launch. Drag devices in
@@ -39,12 +39,12 @@ connected device. The receiver opens the viewer when the offer arrives.
 Use **Stop screen share** from the tray to end capture and release any keys
 held in the shared window.
 
-Use `superflow-rust install` to register the preview for the current user.
-On macOS, run it from a packaged `SuperFlow Rust Preview.app`. Use
+Use `superflow-rust install` to install SuperFlow for the current user.
+On macOS, run it from a packaged `SuperFlow.app`. Use
 `superflow-rust autostart enable` or `autostart disable` to control background
-sharing at sign-in. The preview has its own application and startup entries.
+sharing at sign-in.
 
-## Package the desktop preview
+## Package the desktop app
 
 Build the target binary with the `desktop` feature and pass it to the Rust
 packager. For example, on an Apple silicon Mac:
@@ -55,7 +55,7 @@ MACOSX_DEPLOYMENT_TARGET=14.2 cargo build --locked --release \
   --manifest-path rust/Cargo.toml
 cargo run --locked --bin superflow-package --manifest-path rust/Cargo.toml -- \
   rust/target/aarch64-apple-darwin/release/superflow-rust \
-  aarch64-apple-darwin dist/superflow-rust-preview
+  aarch64-apple-darwin dist/superflow
 ```
 
 Use the target executable and matching Rust target triple for Windows or
@@ -97,14 +97,14 @@ rust/target/release/superflow-rust \
   --peer "Name of the paired computer"
 ```
 
-Stop the Go process on the Mac before starting the preview so both apps do not
+Stop the Go process on the Mac before starting the Rust app so both apps do not
 try to capture the same input or listen on the same port. Keep the paired Go
-app running on the second computer. The Mac preview needs Accessibility and
+app running on the second computer. The Mac app needs Accessibility and
 Input Monitoring for its signed application.
 
-The preview reuses the existing device identity, pairing token, pinned
+SuperFlow reuses the existing device identity, pairing token, pinned
 certificate, and saved screen layout.
-When the Rust preview joins as a node, it uses the coordinates supplied by
+When the Rust app joins as a node, it uses the coordinates supplied by
 the paired hub. A Rust hub can accept multiple paired devices and grants
 keyboard and mouse focus to one device at a time. New paired devices are
 added to the saved layout when automatic placement is enabled. Press
@@ -112,7 +112,7 @@ Ctrl+Alt+Esc to return to the local desktop during an outbound handoff.
 
 ## Run on Linux X11
 
-Build the preview with the same Cargo command and launch it from the X11
+Build SuperFlow with the same Cargo command and launch it from the X11
 session, passing `"$HOME/.config/SuperFlow/v2.json"` to `--config`. Stop the Go
 instance on that computer first. The backend uses XInput 2.1 for capture,
 XTEST for injection, and XFixes for cursor visibility. Ctrl+Alt+Esc releases
@@ -134,7 +134,7 @@ that computer first. The backend uses native Win32 hooks and SendInput.
 
 ## Audio
 
-The preview reads the existing four audio routes, destination, system audio
+SuperFlow reads the existing four audio routes, destination, system audio
 gains, codec, and buffer duration from the v2 profile. Capture is active only
 while the configured destination is connected. The Rust Opus codec is built
 into the executable.
@@ -165,7 +165,7 @@ control, omit `--control` and `--resize`. The viewer preserves the source
 aspect ratio and requests a stream at the window's pixel size. Press
 Ctrl+Alt+F10 to switch between matching and original pixels. Press
 Ctrl+Alt+F11 to toggle full screen. On Debian-family
-systems, the native X11 viewer uses the `libxkbcommon-x11-0` runtime package.
+systems, source builds use the `libxkbcommon-x11-0` package. Linux release archives bundle the runtime.
 
 ## Tests
 

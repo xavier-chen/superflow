@@ -131,8 +131,8 @@ fn transport() -> Arc<TransportConfig> {
     Arc::new(config)
 }
 
-// This preview uses Ring for the existing Go P-256 certificate format. Keep
-// provider selection here so a production build can enable hybrid key exchange.
+// Keep provider selection here for compatibility with Go's P-256 certificate
+// format and to allow a future build to enable hybrid key exchange.
 #[allow(deprecated)]
 fn crypto_provider() -> rustls::crypto::CryptoProvider {
     ring::default_provider()
@@ -357,7 +357,7 @@ fn check_identity(profile: &Profile, peer: &Hello, filter: Option<&str>) -> Resu
     );
     ensure!(
         filter.is_none_or(|name| peer.name == name),
-        "peer is outside this preview session"
+        "peer is outside this session"
     );
     Ok(())
 }
@@ -744,7 +744,7 @@ pub async fn run(
                     }
                 });
             }
-            endpoint.close(0_u32.into(), b"preview stopped");
+            endpoint.close(0_u32.into(), b"SuperFlow stopped");
             if let Some(task) = announcement {
                 task.abort();
             }
@@ -783,7 +783,7 @@ pub async fn run(
                     _ = time::sleep(Duration::from_secs(1)) => {}
                 }
             }
-            endpoint.close(0_u32.into(), b"preview stopped");
+            endpoint.close(0_u32.into(), b"SuperFlow stopped");
             if let Some(task) = discovery {
                 task.abort();
             }

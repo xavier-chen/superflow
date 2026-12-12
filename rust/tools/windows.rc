@@ -5,7 +5,7 @@
   FILEVERSION @VERSION_NUMBERS@
   PRODUCTVERSION @VERSION_NUMBERS@
   FILEFLAGSMASK 0x3fL
-  FILEFLAGS 0x02L
+  FILEFLAGS 0x00L
   FILEOS 0x40004L
   FILETYPE 0x01L
 BEGIN
@@ -16,7 +16,7 @@ BEGIN
       VALUE "FileDescription", "SuperFlow connected workspace"
       VALUE "FileVersion", "@VERSION@"
       VALUE "OriginalFilename", "superflow-rust.exe"
-      VALUE "ProductName", "SuperFlow Rust Preview"
+      VALUE "ProductName", "SuperFlow"
       VALUE "ProductVersion", "@VERSION@"
     END
   END

@@ -2,85 +2,64 @@
   <img src="docs/assets/superflow-logo.svg" width="250" alt="SuperFlow">
 </p>
 
-<h1 align="center">Share your keyboard, mouse, and audio across computers</h1>
+<h1 align="center">One workspace across your computers</h1>
 
 <p align="center">
-  Move between macOS, Windows, and Linux from one desk. Copy text across devices and bring their sound and microphones into the same workspace.
+  Share a keyboard, mouse, clipboard, and audio across macOS, Windows, and Linux. Open a window or display from a paired computer and control it from your desk.
 </p>
 
 <p align="center">
-  <strong><a href="#download">Download</a></strong>
+  <strong><a href="#download">Download 1.0</a></strong>
   &nbsp;·&nbsp; <a href="#quick-start">Quick start</a>
   &nbsp;·&nbsp; <a href="#screen-sharing">Screen sharing</a>
   &nbsp;·&nbsp; <a href="README.zh-CN.md" lang="zh-CN">简体中文</a>
 </p>
 
-<p align="center">
-  <img src="docs/assets/workspace.png" width="880" alt="SuperFlow 0.8.0-alpha workspace showing a Mac mini and a Linux workstation side by side, with keyboard, mouse, and clipboard sharing enabled">
-</p>
-
 ## Download
 
-The Go desktop app is available to [build from source](#build-from-source). The published installers below are for **0.7.0-alpha**. [Release notes and checksums](https://github.com/xavier-chen/superflow/releases/tag/v0.7.0-alpha)
+**SuperFlow 1.0** is the Rust release. [Release notes and SHA-256 checksums](https://github.com/xavier-chen/superflow/releases/tag/v1.0.0)
 
 | Platform | Download |
 | --- | --- |
-| macOS 14+ | [Apple Silicon](https://github.com/xavier-chen/superflow/releases/download/v0.7.0-alpha/SuperFlow-0.7.0-alpha-macos-arm64.zip) |
-| Windows 10+ | [x64](https://github.com/xavier-chen/superflow/releases/download/v0.7.0-alpha/SuperFlow-0.7.0-alpha-windows-x64.zip) |
-| Linux | [x64](https://github.com/xavier-chen/superflow/releases/download/v0.7.0-alpha/SuperFlow-0.7.0-alpha-linux-x64.tar.gz) · [ARM64](https://github.com/xavier-chen/superflow/releases/download/v0.7.0-alpha/SuperFlow-0.7.0-alpha-linux-arm64.tar.gz) |
+| macOS 14.2+ | [Apple silicon](https://github.com/xavier-chen/superflow/releases/download/v1.0.0/SuperFlow-1.0.0-macos-arm64.zip) |
+| Windows 10+ | [x64](https://github.com/xavier-chen/superflow/releases/download/v1.0.0/SuperFlow-1.0.0-windows-amd64.zip) |
+| Linux | [x64](https://github.com/xavier-chen/superflow/releases/download/v1.0.0/SuperFlow-1.0.0-linux-amd64.tar.gz) · [ARM64](https://github.com/xavier-chen/superflow/releases/download/v1.0.0/SuperFlow-1.0.0-linux-arm64.tar.gz) |
 
-The screenshot shows the workspace in **0.8.0-alpha**.
+Linux packages target glibc 2.39+ on x64 and glibc 2.31+ on ARM64. The macOS archive is ad-hoc signed. Apple notarization is pending. [Apple guidance on opening downloaded apps](https://support.apple.com/en-us/102445)
 
 ## Quick start
 
-1. Open SuperFlow on the computer with your keyboard and mouse. Choose **Use this keyboard and mouse** and copy the connection invitation.
-2. On the other computer, choose **Connect to another computer** and paste the invitation. SuperFlow sets the address and initial screen layout.
-3. Open **Screen layout** to match the arrangement on your desk, then move your pointer across a shared edge. Press `Ctrl+Alt+Esc` to return to the local computer.
+1. Extract the archive and open SuperFlow. Use **Settings → Install for this user** to add it to your applications.
+2. Choose **Create a workspace**, then use **Add device → Copy invitation**. On the second computer, choose **Join with an invitation**, paste it, and connect.
+3. Open **Devices → Screen layout → Adjust** and arrange the screens as they sit on your desk. Move the pointer across a shared edge. Press `Ctrl+Alt+Esc` to return to the local computer.
 
 | Feature | What you can do |
 | --- | --- |
-| **Keyboard and mouse** | Move between computers at screen edges and type on the active computer. |
-| **System audio** | Mix audio from several computers and set the volume for each source. |
-| **Microphone** | Route a microphone independently when you enable sharing. |
-| **Text clipboard** | Copy and paste text across paired computers. |
-| **Tray and menu bar** | Manage sharing in the background. On macOS, reopen the window from the menu bar icon. |
+| **Keyboard and mouse** | Move across screens and type on the active computer. |
+| **Text clipboard** | Copy and paste text between paired computers. |
+| **Audio and microphone** | Send or listen to system sound, mix devices, adjust their volume, and route the microphone independently. |
+| **Tray and menu bar** | Keep sharing in the background and reopen the workspace from the tray. |
+| **Language** | Follow the system language or select English or Simplified Chinese in **Settings**. |
 
-Use **Audio & microphone** to share system sound on the source computer and play it on the destination. The app follows your system language, with a manual switch under **Settings → Language**.
+**Upgrading from Go?** Quit the old app on the device you are upgrading, then open 1.0. SuperFlow reuses your v2 profile, including device identities, pairing, audio settings, and screen layout. Devices running the Go version can stay paired during the upgrade.
 
 ## Screen sharing
 
-In the Go desktop app, choose **Devices → Remote windows** to open an application window from a paired computer. Choose **Remote desktop** to view an entire display. The viewer can match its resolution to the local window, show the original pixels, and send keyboard and mouse input when enabled.
+On **Devices**, choose **Remote windows** and select **Windows** or **Displays**. You can enable keyboard and mouse control and match the source window to the local viewer size. The H.264 video stream uses the existing encrypted connection to the paired device.
 
-macOS 14+ and Linux X11 can share windows and displays. Windows can view an incoming share. Video travels over the existing encrypted connection using H.264. Either computer in a directly paired set can start an edge crossing with its own keyboard and mouse.
+macOS and Linux X11 can share application windows and displays. Windows can receive, view, and control an incoming share. On macOS, grant Screen & System Audio Recording permission for capture and Accessibility and Input Monitoring for keyboard and mouse sharing. Linux Wayland keyboard and mouse sharing requires access to the configured input devices and `/dev/uinput`. [Platform setup and screen-sharing controls](rust/README.md)
 
 ## Build from source
 
-Install **Go 1.26 or later** and the graphics toolchain for your platform, then run this command from the repository root.
+Install Rust and Cargo, then run these commands from the repository root.
 
 ```sh
-go run ./cmd/superflow-build --desktop
+cargo build --locked --release --features desktop --bin superflow-rust --manifest-path rust/Cargo.toml
+rust/target/release/superflow-rust ui
 ```
 
-The desktop package is written to `dist/`. Run `go test ./...` for the Go test suite. For a headless build, use `go run ./cmd/superflow-build --all`.
-
-The [Rust input preview](rust/README.md) supports keyboard and mouse sharing on macOS and Linux X11. It can connect to the Go app using the same pairing and screen layout.
-
-<details>
-<summary>Platform requirements</summary>
-
-- **macOS** requires Xcode Command Line Tools to build. Enable Accessibility and Input Monitoring for local input sharing. Screen capture requires Screen Recording permission. A virtual audio device is required to capture system audio or expose a remote microphone to other apps.
-- **Windows** builds with MinGW. System audio capture uses WASAPI loopback.
-- **Linux** builds with a C compiler and OpenGL/X11 development libraries. The desktop UI uses X11 or Xwayland. Wayland input sharing is experimental and can require access to evdev and uinput.
-
-</details>
-
-<details>
-<summary>Network and audio</summary>
-
-SuperFlow pairs computers over QUIC and pins the invitation host’s TLS certificate. Input, clipboard, and screen sharing use separate reliable streams. Pointer motion and audio use datagrams. Audio negotiates Opus when available and falls back to PCM.
-
-</details>
+For platform dependencies, packaging, audio routing, and interoperability tests, see the [Rust developer guide](rust/README.md). The [Go developer guide](docs/GO.md) covers the previous implementation.
 
 ## Project links
 
-[Report an issue](https://github.com/xavier-chen/superflow/issues/new) · [Open-source credits](ACKNOWLEDGMENTS.md) · [Brand assets](docs/assets/)
+[Releases](https://github.com/xavier-chen/superflow/releases) · [Report an issue](https://github.com/xavier-chen/superflow/issues/new) · [Open-source credits](ACKNOWLEDGMENTS.md)
