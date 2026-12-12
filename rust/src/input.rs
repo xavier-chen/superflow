@@ -132,6 +132,11 @@ impl Input {
         self.outgoing.as_ref().is_some_and(|h| h.active)
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn reject_native_handoff(&mut self) {
+        self.return_local(None);
+    }
+
     pub fn take_native_actions(&mut self) -> VecDeque<NativeAction> {
         std::mem::take(&mut self.actions)
     }

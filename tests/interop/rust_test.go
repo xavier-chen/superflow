@@ -1,5 +1,6 @@
 // Package interop exercises the real Go transport against the Rust preview
-// using temporary, loopback-only identities and no system input capture.
+// using temporary, loopback-only identities. The optional native test must run
+// in an isolated X11 session.
 package interop
 
 import (
@@ -8,10 +9,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jezek/xgb"
+	"github.com/jezek/xgb/xproto"
 	"github.com/quic-go/quic-go"
 	"superflow.local/superflow/internal/config"
 	"superflow.local/superflow/internal/transport"
@@ -22,6 +26,10 @@ func TestRustGoInputInterop(t *testing.T) {
 	binary := os.Getenv("SUPERFLOW_RUST_BINARY")
 	if binary == "" {
 		t.Skip("set SUPERFLOW_RUST_BINARY to the built Rust preview")
+	}
+	nativeX11 := os.Getenv("SUPERFLOW_RUST_X11") == "1"
+	if nativeX11 && (runtime.GOOS != "linux" || os.Getenv("DISPLAY") == "") {
+		t.Fatal("run the native interoperability test on Linux in an isolated X11 session")
 	}
 	for _, rustHub := range []bool{true, false} {
 		name := "Rust node"
@@ -49,7 +57,7 @@ func TestRustGoInputInterop(t *testing.T) {
 			var peer *transport.Session
 			var logs <-chan string
 			if rustHub {
-				logs = startRust(t, ctx, binary, hub, "Laptop")
+				logs = startRust(t, ctx, binary, hub, "Laptop", nativeX11)
 				address := expectLog(t, ctx, logs, "Rust input hub listening on ")
 				if err := node.Pair(code, address); err != nil {
 					t.Fatal(err)
@@ -79,7 +87,7 @@ func TestRustGoInputInterop(t *testing.T) {
 				if err := node.Pair(code, listener.Addr().String()); err != nil {
 					t.Fatal(err)
 				}
-				logs = startRust(t, ctx, binary, node, "Desk")
+				logs = startRust(t, ctx, binary, node, "Desk", nativeX11)
 				connection, acceptErr := listener.Accept(ctx)
 				if acceptErr != nil {
 					t.Fatal(acceptErr)
@@ -120,12 +128,24 @@ func TestRustGoInputInterop(t *testing.T) {
 					t.Fatal("could not send Shift")
 				}
 			}
-			expectLog(t, ctx, logs, "probe left Shift down")
-			expectLog(t, ctx, logs, "probe right Shift down")
-			expectLog(t, ctx, logs, "probe left Shift up")
+			prefix := "probe"
+			if nativeX11 {
+				prefix = "injected"
+			}
+			expectLog(t, ctx, logs, prefix+" left Shift down")
+			expectLog(t, ctx, logs, prefix+" right Shift down")
+			expectLog(t, ctx, logs, prefix+" left Shift up")
+			if nativeX11 {
+				checkX11Shift(t, false, true)
+			}
 			peer.SendMotion(wire.Event{Type: "move", Epoch: 1, Sequence: 4, X: .9, Y: .4})
 			peer.Close()
-			expectLog(t, ctx, logs, "probe released 1 held keys")
+			if nativeX11 {
+				expectLog(t, ctx, logs, "injected right Shift up")
+				checkX11Shift(t, false, false)
+			} else {
+				expectLog(t, ctx, logs, "probe released 1 held keys")
+			}
 		})
 	}
 }
@@ -139,13 +159,34 @@ func expectRejected(t *testing.T, ctx context.Context, profile *config.Config) {
 	}
 }
 
-func startRust(t *testing.T, ctx context.Context, binary string, cfg *config.Config, peer string) <-chan string {
+func checkX11Shift(t *testing.T, left, right bool) {
+	t.Helper()
+	conn, err := xgb.NewConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	state, err := xproto.QueryKeymap(conn).Reply()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pressed := func(code int) bool { return state.Keys[code/8]&(1<<uint(code%8)) != 0 }
+	if pressed(50) != left || pressed(62) != right {
+		t.Fatalf("X11 left/right Shift = %t/%t, want %t/%t", pressed(50), pressed(62), left, right)
+	}
+}
+
+func startRust(t *testing.T, ctx context.Context, binary string, cfg *config.Config, peer string, nativeX11 bool) <-chan string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "v2.json")
 	if err := config.Save(path, cfg); err != nil {
 		t.Fatal(err)
 	}
-	command := exec.CommandContext(ctx, binary, "--config", path, "--probe", "--diagnostics", "--peer", peer)
+	args := []string{"--config", path, "--diagnostics", "--peer", peer}
+	if !nativeX11 {
+		args = append(args, "--probe")
+	}
+	command := exec.CommandContext(ctx, binary, args...)
 	output, err := command.StderrPipe()
 	if err != nil {
 		t.Fatal(err)

@@ -1,5 +1,7 @@
 mod config;
 mod input;
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 mod session;
@@ -190,16 +192,24 @@ fn run_native(
     macos::run(input, stop, diagnostics, ready)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+fn run_native(
+    input: input::Shared,
+    stop: watch::Receiver<bool>,
+    diagnostics: bool,
+    ready: oneshot::Sender<()>,
+) -> Result<()> {
+    linux::run(input, stop, diagnostics, ready)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn run_native(
     _: input::Shared,
     _: watch::Receiver<bool>,
     _: bool,
     _: oneshot::Sender<()>,
 ) -> Result<()> {
-    bail!(
-        "this Rust preview has a macOS input backend; use the existing Go build on the other computer"
-    )
+    bail!("this Rust preview supports macOS and Linux X11 input")
 }
 
 fn main() -> std::process::ExitCode {

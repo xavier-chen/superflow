@@ -21,7 +21,7 @@
 
 ## 下载
 
-**SuperFlow 1.0.0** 可[从源码构建](#从源码构建)。下方已发布的安装包为 **0.7.0-alpha**。 [发行说明与校验值](https://github.com/xavier-chen/superflow/releases/tag/v0.7.0-alpha)
+Go 桌面版可[从源码构建](#从源码构建)。下方已发布的安装包为 **0.7.0-alpha**。 [发行说明与校验值](https://github.com/xavier-chen/superflow/releases/tag/v0.7.0-alpha)
 
 | 系统 | 下载 |
 | --- | --- |
@@ -49,7 +49,7 @@
 
 ## 屏幕共享
 
-在 **1.0.0** 中，打开 **设备 → 远端窗口**，可以查看已配对电脑上的单个应用窗口。选择 **远端桌面** 可以查看整个显示器。查看器支持匹配本地窗口分辨率、按原始像素显示，以及按需操作键盘和鼠标。
+在 Go 桌面版中，打开 **设备 → 远端窗口**，可以查看已配对电脑上的单个应用窗口。选择 **远端桌面** 可以查看整个显示器。查看器支持匹配本地窗口分辨率、按原始像素显示，以及按需操作键盘和鼠标。
 
 macOS 14+ 和 Linux X11 可以分享窗口与显示器。Windows 可以接收已发起的共享。画面通过现有加密连接以 H.264 传输。直接配对的两台电脑都可以用自己的键鼠发起跨屏切换。 [屏幕共享设置](docs/GO.md#远程窗口与桌面)
 
@@ -63,7 +63,7 @@ go run ./cmd/superflow-build --desktop
 
 生成的桌面安装包位于 `dist/`。可用 `go test ./...` 运行 Go 测试，或用 `go run ./cmd/superflow-build --all` 构建无界面的核心程序。
 
-[Rust 键鼠预览版](rust/README.md)可以沿用现有配对和屏幕布局，与 Go 版互通。
+[Rust 键鼠预览版](rust/README.md)支持 macOS 与 Linux X11 的键鼠共享，可以沿用现有配对和屏幕布局，与 Go 版互通。
 
 <details>
 <summary>系统要求</summary>

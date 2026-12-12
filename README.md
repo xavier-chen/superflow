@@ -21,7 +21,7 @@
 
 ## Download
 
-**SuperFlow 1.0.0** is available to [build from source](#build-from-source). The published installers below are for **0.7.0-alpha**. [Release notes and checksums](https://github.com/xavier-chen/superflow/releases/tag/v0.7.0-alpha)
+The Go desktop app is available to [build from source](#build-from-source). The published installers below are for **0.7.0-alpha**. [Release notes and checksums](https://github.com/xavier-chen/superflow/releases/tag/v0.7.0-alpha)
 
 | Platform | Download |
 | --- | --- |
@@ -49,7 +49,7 @@ Use **Audio & microphone** to share system sound on the source computer and play
 
 ## Screen sharing
 
-In **1.0.0**, choose **Devices → Remote windows** to open an application window from a paired computer. Choose **Remote desktop** to view an entire display. The viewer can match its resolution to the local window, show the original pixels, and send keyboard and mouse input when enabled.
+In the Go desktop app, choose **Devices → Remote windows** to open an application window from a paired computer. Choose **Remote desktop** to view an entire display. The viewer can match its resolution to the local window, show the original pixels, and send keyboard and mouse input when enabled.
 
 macOS 14+ and Linux X11 can share windows and displays. Windows can view an incoming share. Video travels over the existing encrypted connection using H.264. Either computer in a directly paired set can start an edge crossing with its own keyboard and mouse.
 
@@ -63,7 +63,7 @@ go run ./cmd/superflow-build --desktop
 
 The desktop package is written to `dist/`. Run `go test ./...` for the Go test suite. For a headless build, use `go run ./cmd/superflow-build --all`.
 
-The [Rust input preview](rust/README.md) can connect to the Go app using the same pairing and screen layout.
+The [Rust input preview](rust/README.md) supports keyboard and mouse sharing on macOS and Linux X11. It can connect to the Go app using the same pairing and screen layout.
 
 <details>
 <summary>Platform requirements</summary>
