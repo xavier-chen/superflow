@@ -1,5 +1,5 @@
 use crate::{
-    clipboard,
+    audio, clipboard,
     config::{Mode, Profile, Screen},
     input::{Link, Shared},
     wire::{self, ClipboardText, Event, Hello, Kind},
@@ -185,7 +185,7 @@ fn local_hello(profile: &Profile) -> Hello {
         id: profile.id.clone(),
         name: profile.name.clone(),
         token: String::new(),
-        codecs: vec!["pcm".into()],
+        codecs: vec!["opus".into(), "pcm".into()],
         focus_ack: true,
         peer_input: profile.input,
         screen_pair: Vec::new(),
@@ -213,6 +213,7 @@ fn usable_pair(pair: &[Screen], local: &str, peer: &str) -> bool {
 
 struct Session {
     peer: String,
+    opus: bool,
     layout: Vec<Screen>,
     input_enabled: bool,
     send: SendStream,
@@ -320,6 +321,7 @@ async fn authenticate(
     };
     send.set_priority(10)?;
     Ok(Session {
+        opus: peer.codecs.iter().any(|codec| codec == "opus"),
         input_enabled: profile.input && peer.peer_input && peer.focus_ack,
         peer: peer.name,
         layout,
@@ -359,10 +361,12 @@ async fn serve(
     session: Session,
     input: &Shared,
     clipboard: Option<&clipboard::Bridge>,
+    audio: Option<&audio::Router>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     let Session {
         peer,
+        opus,
         layout,
         input_enabled,
         mut send,
@@ -380,7 +384,8 @@ async fn serve(
         .collect();
     eprintln!("peer connected: {peer}; layout: {}", positions.join(", "));
     let mut clipboard_updates = clipboard.map(clipboard::Bridge::subscribe);
-    let clipboard_source: Arc<str> = Arc::from(peer.as_str());
+    let peer_name: Arc<str> = Arc::from(peer.as_str());
+    let mut audio_packets = audio.and_then(|router| router.connect(peer_name.clone(), opus));
     if input_enabled {
         input.lock().expect("input state").connect(
             Link {
@@ -417,11 +422,32 @@ async fn serve(
         result = async {
             loop {
                 let bytes = connection.read_datagram().await?;
-                if input_enabled && let Some(event) = Event::read_motion(&bytes) {
-                    input.lock().expect("input state").receive(&peer, event);
+                if let Some(event) = Event::read_motion(&bytes) {
+                    if input_enabled {
+                        input.lock().expect("input state").receive(&peer, event);
+                    }
+                } else if let Some(router) = audio {
+                    router.receive(&peer_name, bytes);
                 }
             }
-        }, if input_enabled => result,
+        } => result,
+        result = async {
+            let packets = audio_packets.as_mut().expect("audio branch is enabled");
+            loop {
+                match packets.recv().await {
+                    Ok(packet) => {
+                        match connection.send_datagram(packet) {
+                            Ok(()) | Err(quinn::SendDatagramError::TooLarge)
+                                | Err(quinn::SendDatagramError::UnsupportedByPeer) => {},
+                            Err(error) => return Err(error.into()),
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            Ok(())
+        }, if audio_packets.is_some() => result,
         result = async {
             let mut ticker = time::interval(Duration::from_secs_f64(1.0 / 120.0));
             ticker.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
@@ -439,7 +465,7 @@ async fn serve(
                 if let Some(bridge) = clipboard {
                     let text: ClipboardText = wire::read(&mut clipboard_receive).await?;
                     if text.text.len() <= wire::MAX_CLIPBOARD_TEXT {
-                        bridge.apply(clipboard_source.clone(), text);
+                        bridge.apply(peer_name.clone(), text);
                     }
                 } else {
                     // Clipboard is required by the v2 handshake. Drain without
@@ -471,6 +497,9 @@ async fn serve(
     connection.close(0_u32.into(), b"input session ended");
     if input_enabled {
         input.lock().expect("input state").disconnect(&peer);
+    }
+    if let Some(router) = audio {
+        router.disconnect(&peer);
     }
     eprintln!("peer disconnected: {peer}");
     result
@@ -513,6 +542,7 @@ pub async fn run(
     profile: Profile,
     input: Shared,
     clipboard: Option<clipboard::Bridge>,
+    audio: Option<Arc<audio::Router>>,
     mut shutdown: watch::Receiver<bool>,
     peer_filter: Option<String>,
 ) -> Result<()> {
@@ -545,11 +575,12 @@ pub async fn run(
                     incoming.refuse();
                     continue;
                 }
-                let (profile, directory, input, clipboard, peer_filter, mut shutdown) = (
+                let (profile, directory, input, clipboard, audio, peer_filter, mut shutdown) = (
                     profile.clone(),
                     directory.clone(),
                     input.clone(),
                     clipboard.clone(),
+                    audio.clone(),
                     peer_filter.clone(),
                     shutdown.clone(),
                 );
@@ -577,9 +608,15 @@ pub async fn run(
                     };
                     match result {
                         Ok(Ok((connection, session))) => {
-                            if let Err(err) =
-                                serve(connection, session, &input, clipboard.as_ref(), shutdown)
-                                    .await
+                            if let Err(err) = serve(
+                                connection,
+                                session,
+                                &input,
+                                clipboard.as_ref(),
+                                audio.as_deref(),
+                                shutdown,
+                            )
+                            .await
                             {
                                 eprintln!("session ended: {err}");
                             }
@@ -608,6 +645,7 @@ pub async fn run(
                             session,
                             &input,
                             clipboard.as_ref(),
+                            audio.as_deref(),
                             shutdown.clone(),
                         )
                         .await

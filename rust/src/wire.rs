@@ -1,5 +1,6 @@
 use crate::config::{Screen, valid_id, valid_name};
 use anyhow::{Result, ensure};
+use bytes::{BufMut, Bytes, BytesMut};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -8,6 +9,92 @@ pub const ALPN: &[u8] = b"superflow/2";
 pub const CLIPBOARD_STREAM: u8 = 2;
 pub const MAX_FRAME: usize = 1 << 20;
 const MOTION: u8 = 1;
+const AUDIO: u8 = 2;
+const AUDIO_HEADER: usize = 11;
+pub const PCM_SAMPLES: usize = 240 * 2;
+pub const PCM_BYTES: usize = PCM_SAMPLES * 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AudioChannel {
+    System = 1,
+    Microphone = 2,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioCodec {
+    Pcm = 1,
+    Opus = 2,
+}
+
+impl AudioCodec {
+    pub fn samples(self) -> usize {
+        match self {
+            Self::Pcm => PCM_SAMPLES,
+            Self::Opus => PCM_SAMPLES * 2,
+        }
+    }
+
+    fn valid_payload(self, length: usize) -> bool {
+        match self {
+            Self::Pcm => length == PCM_BYTES,
+            Self::Opus => (1..=1000).contains(&length),
+        }
+    }
+}
+
+pub struct AudioPacket {
+    pub channel: AudioChannel,
+    pub codec: AudioCodec,
+    pub sequence: u64,
+    pub payload: Bytes,
+}
+
+impl AudioPacket {
+    pub fn read(packet: Bytes) -> Option<Self> {
+        if packet.len() < AUDIO_HEADER || packet[0] != AUDIO {
+            return None;
+        }
+        let channel = match packet[1] {
+            1 => AudioChannel::System,
+            2 => AudioChannel::Microphone,
+            _ => return None,
+        };
+        let codec = match packet[2] {
+            1 => AudioCodec::Pcm,
+            2 => AudioCodec::Opus,
+            _ => return None,
+        };
+        codec
+            .valid_payload(packet.len() - AUDIO_HEADER)
+            .then(|| Self {
+                channel,
+                codec,
+                sequence: u64::from_be_bytes(
+                    packet[3..AUDIO_HEADER].try_into().expect("audio header"),
+                ),
+                payload: packet.slice(AUDIO_HEADER..),
+            })
+    }
+
+    pub fn encode(
+        channel: AudioChannel,
+        codec: AudioCodec,
+        sequence: u64,
+        payload: &[u8],
+    ) -> Result<Bytes> {
+        ensure!(
+            codec.valid_payload(payload.len()),
+            "invalid audio payload length"
+        );
+        let mut packet = BytesMut::with_capacity(AUDIO_HEADER + payload.len());
+        packet.put_u8(AUDIO);
+        packet.put_u8(channel as u8);
+        packet.put_u8(codec as u8);
+        packet.put_u64(sequence);
+        packet.extend_from_slice(payload);
+        Ok(packet.freeze())
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 pub struct Hello {

@@ -1,3 +1,4 @@
+mod audio;
 mod clipboard;
 mod config;
 mod input;
@@ -54,7 +55,10 @@ fn args() -> Result<Option<Args>> {
             Some("--help" | "-h") => {
                 println!(
                     "superflow-rust --config PATH [--peer NAME] [--diagnostics]\n\
-                    Input and clipboard preview for an existing Go v2 profile.\n\
+                    Input, clipboard, and audio preview for an existing Go v2 profile.\n\
+                    superflow-rust audio-devices\n\
+                    superflow-rust audio-capture [--device ID] [--loopback]\n\
+                    superflow-rust audio-play [--device ID]\n\
                     --probe runs a headless, loopback-only interoperability test."
                 );
                 return Ok(None);
@@ -72,6 +76,43 @@ fn args() -> Result<Option<Args>> {
         diagnostics,
         probe,
     }))
+}
+
+fn audio_command() -> Result<bool> {
+    let mut args = env::args_os().skip(1);
+    let command = args.next();
+    let capture = match command.as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some("audio-devices") => {
+            ensure!(args.next().is_none(), "audio-devices takes no arguments");
+            audio::native::list()?;
+            return Ok(true);
+        }
+        Some("audio-capture") => true,
+        Some("audio-play") => false,
+        _ => return Ok(false),
+    };
+    let mut id = String::new();
+    let mut loopback = false;
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--device") => {
+                id = args
+                    .next()
+                    .context("missing audio device ID")?
+                    .into_string()
+                    .map_err(|_| anyhow::anyhow!("audio device ID must be UTF-8"))?;
+            }
+            Some(arg) if arg.starts_with("--device=") => id = arg["--device=".len()..].into(),
+            Some("--loopback") if capture => loopback = true,
+            _ => bail!("unknown audio command argument"),
+        }
+    }
+    if capture {
+        audio::native::capture(&id, loopback)?;
+    } else {
+        audio::native::play(&id)?;
+    }
+    Ok(true)
 }
 
 fn loopback(address: &str) -> bool {
@@ -96,6 +137,9 @@ async fn wait_for_signal() {
 }
 
 fn run() -> Result<()> {
+    if audio_command()? {
+        return Ok(());
+    }
     let Some(args) = args()? else { return Ok(()) };
     let profile = config::Profile::load(&args.config)?;
     if args.probe {
@@ -128,6 +172,7 @@ fn run() -> Result<()> {
         (None, None)
     };
     let (ready, started) = oneshot::channel();
+    let probe = args.probe;
     let worker = runtime.spawn({
         let input = input.clone();
         let stop = stop.clone();
@@ -136,8 +181,16 @@ fn run() -> Result<()> {
             if started.await.is_err() {
                 return Ok(());
             }
-            let result = session::run(profile, input, clipboard, shutdown, args.peer).await;
+            let (audio, mut audio_workers) = if probe {
+                (None, tokio::task::JoinSet::new())
+            } else {
+                let (audio, workers) =
+                    audio::Router::start(profile.audio.clone(), shutdown.clone());
+                (Some(audio), workers)
+            };
+            let result = session::run(profile, input, clipboard, audio, shutdown, args.peer).await;
             stop.send_replace(true);
+            while audio_workers.join_next().await.is_some() {}
             result
         }
     });

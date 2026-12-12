@@ -1,9 +1,9 @@
 # SuperFlow Rust preview
 
-The Rust preview exchanges keyboard, mouse, and clipboard text with the v2 Go
-build. It has native input backends for macOS, Linux X11, and Windows. Windows
-input currently has build coverage. Audio, screen sharing, discovery, and the
-desktop app are available in the Go build.
+The Rust preview exchanges keyboard, mouse, clipboard text, system audio, and
+microphone audio with the v2 Go build. It has native input and audio backends
+for macOS, Linux X11, and Windows. Windows currently has build coverage.
+Screen sharing, discovery, and the desktop app are available in the Go build.
 
 ## Run on a paired Mac
 
@@ -41,6 +41,20 @@ Build with Cargo and launch `superflow-rust.exe --config
 "%APPDATA%\SuperFlow\v2.json"` from Command Prompt. Stop the Go instance on
 that computer first. The backend uses native Win32 hooks and SendInput.
 
+## Audio
+
+The preview reads the existing four audio routes, destination, system audio
+gains, codec, and buffer duration from the v2 profile. Capture is active only
+while the configured destination is connected. The Rust Opus codec is built
+into the executable.
+
+`superflow-rust audio-devices` lists capture and playback devices with the
+same IDs used in Go profiles. Routes starting with `@self audio-capture` or
+`@self audio-play` use the built-in audio backend. Both subcommands use
+48 kHz stereo signed 16-bit little-endian PCM. On Linux, the program uses the
+desktop's PulseAudio or PipeWire-Pulse service. Building on Debian-family
+distributions requires `pkg-config` and `libasound2-dev`.
+
 ## Tests
 
 Run these commands from the repository root.
@@ -70,7 +84,9 @@ another client can grab the pointer after SuperFlow releases it. The native
 interoperability test also verifies the X11 key state after the Go peer
 disconnects with right Shift still held. The clipboard test requires `xclip`
 as a test fixture and checks that text reaches either side without echoing
-back to the sender.
+back to the sender. The audio fixture sends a synthetic system audio signal
+from Rust to Go and a synthetic microphone signal from Go to Rust using
+PCM and Opus.
 
 For a physical test, use each machine's own mouse to cross into the other
 machine. Check left Shift, right Shift, and releasing one while the other

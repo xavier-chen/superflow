@@ -6,6 +6,8 @@ package interop
 import (
 	"bufio"
 	"context"
+	"encoding/binary"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,6 +19,7 @@ import (
 	"github.com/jezek/xgb"
 	"github.com/jezek/xgb/xproto"
 	"github.com/quic-go/quic-go"
+	"superflow.local/superflow/internal/audio"
 	"superflow.local/superflow/internal/config"
 	"superflow.local/superflow/internal/transport"
 	"superflow.local/superflow/internal/wire"
@@ -246,6 +249,132 @@ func TestRustHubKeepsFocusAcrossPeerDisconnect(t *testing.T) {
 
 	rejoined, rejoinedEvents := connect(laptop)
 	focus(rejoined, rejoinedEvents, 1, "focus_ack")
+}
+
+func TestRustGoAudioInterop(t *testing.T) {
+	rustBinary := os.Getenv("SUPERFLOW_RUST_BINARY")
+	if rustBinary == "" || runtime.GOOS == "windows" {
+		t.Skip("the synthetic audio fixture uses a POSIX shell")
+	}
+	for name, kind := range map[string]byte{"pcm": wire.PCM, "opus": wire.Opus} {
+		t.Run(name, func(t *testing.T) {
+			encoder, err := audio.NewCodec(kind, true)
+			if err != nil {
+				t.Skipf("Go fixture cannot encode %s: %v", name, err)
+			}
+			defer encoder.Close()
+			decoder, err := audio.NewCodec(kind, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer decoder.Close()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			hub, err := config.New("hub", "Audio Rust")
+			if err != nil {
+				t.Fatal(err)
+			}
+			hub.Input = false
+			hub.Listen = "127.0.0.1:0"
+			x := make([]byte, encoder.Frames*4)
+			for frame := range encoder.Frames {
+				sample := int16(16000 * math.Sin(2*math.Pi*float64(frame)/48))
+				binary.LittleEndian.PutUint16(x[frame*4:], uint16(sample))
+				binary.LittleEndian.PutUint16(x[frame*4+2:], uint16(sample))
+			}
+			dir := t.TempDir()
+			source, sink := filepath.Join(dir, "input.pcm"), filepath.Join(dir, "output.pcm")
+			if err = os.WriteFile(source, x, 0600); err != nil {
+				t.Fatal(err)
+			}
+			hub.Audio.Codec = name
+			hub.Audio.Target = "Audio Go"
+			hub.Audio.SendSystem = []string{"sh", "-c", `while cat "$1"; do sleep .01; done`, "sh", source}
+			hub.Audio.PlayMicrophone = []string{"sh", "-c", `exec cat > "$1"`, "sh", sink}
+			logs := startRust(t, ctx, rustBinary, hub, "", true)
+			address := expectLog(t, ctx, logs, "Rust input hub listening on ")
+			code, err := hub.Code()
+			if err != nil {
+				t.Fatal(err)
+			}
+			node, err := config.New("node", "Audio Go")
+			if err != nil {
+				t.Fatal(err)
+			}
+			node.Input = false
+			if err := node.Pair(code, address); err != nil {
+				t.Fatal(err)
+			}
+			peer, err := transport.Dial(ctx, node)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer peer.Close()
+			expectLog(t, ctx, logs, "peer connected: Audio Go")
+			received := make(chan []byte, 4)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				_ = peer.Run(ctx, transport.Handlers{Datagram: func(datagram []byte) {
+					select {
+					case received <- datagram:
+					case <-ctx.Done():
+					}
+				}})
+			}()
+			defer func() { cancel(); peer.Close(); <-done }()
+
+			testSignal := func(samples []byte) bool {
+				for at := 0; at+1 < len(samples); at += 2 {
+					sample := int16(binary.LittleEndian.Uint16(samples[at:]))
+					if sample > 2000 || sample < -2000 {
+						return true
+					}
+				}
+				return false
+			}
+			gotAudio := false
+			for !gotAudio {
+				select {
+				case packet := <-received:
+					channel, codec, _, payload, err := wire.ParseAudio(packet)
+					if err != nil || channel != wire.SystemAudio || codec != kind {
+						t.Fatalf("unexpected system audio packet: channel=%d codec=%d err=%v", channel, codec, err)
+					}
+					samples, err := decoder.Decode(payload)
+					if err != nil {
+						t.Fatal(err)
+					}
+					gotAudio = testSignal(samples)
+				case <-ctx.Done():
+					t.Fatal("Go did not receive the Rust system audio")
+				}
+			}
+
+			tick := time.NewTicker(time.Duration(encoder.Frames) * time.Second / 48000)
+			defer tick.Stop()
+			for sequence := uint64(0); ; sequence++ {
+				select {
+				case <-tick.C:
+				case <-ctx.Done():
+					t.Fatal("Rust did not play the Go microphone audio")
+				}
+				payload, err := encoder.Encode(x)
+				if err != nil {
+					t.Fatal(err)
+				}
+				packet, err := wire.Audio(wire.Microphone, kind, sequence, payload)
+				if err != nil {
+					t.Fatal(err)
+				}
+				peer.SendAudio(packet)
+				if samples, err := os.ReadFile(sink); err == nil && testSignal(samples) {
+					break
+				}
+			}
+		})
+	}
 }
 
 func TestRustClipboardInterop(t *testing.T) {
