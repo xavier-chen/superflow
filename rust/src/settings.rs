@@ -18,6 +18,7 @@ use time::{Duration, OffsetDateTime};
 pub const DEFAULT_LISTEN: &str = ":42800";
 const CODE_PREFIX: &str = "SF2-";
 const INVITATION_PREFIX: &str = "superflow://connect/";
+static PROFILE_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[derive(Serialize, Deserialize)]
 struct Invitation {
@@ -145,12 +146,24 @@ pub fn remember_screen(
     layout: &[Screen],
     screen: &Screen,
 ) -> Result<()> {
+    let _operation = PROFILE_WRITE.lock().expect("profile update");
     let mut current = Profile::load(path)?;
     ensure!(
         current.id == profile_id && current.auto_layout && current.screens == layout,
         "layout changed on disk; reload the settings to update placements"
     );
     current.screens.push(screen.clone());
+    save(path, &current, true)
+}
+
+pub fn remember_gain(path: &Path, id: &str, peer: &str, gain: f64) -> Result<()> {
+    let _operation = PROFILE_WRITE.lock().expect("profile update");
+    let mut current = Profile::load(path)?;
+    ensure!(
+        current.id == id,
+        "the configured identity changed; reload it"
+    );
+    current.audio.gains.insert(peer.into(), gain);
     save(path, &current, true)
 }
 

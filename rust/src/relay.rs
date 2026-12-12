@@ -34,6 +34,28 @@ pub struct LocalRequest {
 }
 
 #[derive(Serialize, Deserialize)]
+pub struct PeerStats {
+    pub name: String,
+    pub rtt_ms: f64,
+    pub sent: u64,
+    pub received: u64,
+}
+
+pub fn report(peer: &str, connection: &quinn::Connection) {
+    use std::io::Write as _;
+    let stats = connection.stats();
+    let report = PeerStats {
+        name: peer.to_owned(),
+        rtt_ms: stats.path.rtt.as_secs_f64() * 1000.0,
+        sent: stats.udp_tx.bytes,
+        received: stats.udp_rx.bytes,
+    };
+    if let Ok(json) = serde_json::to_string(&report) {
+        let _ = writeln!(std::io::stdout().lock(), "peer {json}");
+    }
+}
+
+#[derive(Serialize, Deserialize)]
 struct Request {
     token: String,
     peer: String,

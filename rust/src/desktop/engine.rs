@@ -2,7 +2,7 @@ use crate::relay;
 use anyhow::{Context, Result};
 use eframe::egui;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     io::{BufRead, BufReader, Write},
     path::Path,
     process::{Child, Command, Stdio},
@@ -17,6 +17,21 @@ pub struct Engine {
     pub last_error: Option<String>,
     viewer: Option<relay::Access>,
     viewer_access: Receiver<relay::Access>,
+    stats_updates: Receiver<relay::PeerStats>,
+    pub stats: HashMap<String, Counters>,
+}
+
+pub struct Counters {
+    sampled: Instant,
+    report: relay::PeerStats,
+    pub send_rate: f64,
+    pub receive_rate: f64,
+}
+
+impl Counters {
+    pub fn latency(&self) -> f64 {
+        self.report.rtt_ms
+    }
 }
 
 impl Engine {
@@ -43,6 +58,7 @@ impl Engine {
             .context("read local viewer settings")?;
         let (send, incoming) = mpsc::sync_channel(128);
         let (access, viewer_access) = mpsc::sync_channel(1);
+        let (stats, stats_updates) = mpsc::sync_channel(128);
         let viewer_context = context.clone();
         std::thread::Builder::new()
             .name("superflow-viewer-access".into())
@@ -55,6 +71,11 @@ impl Engine {
                         && let Ok(settings) = serde_json::from_str(json)
                     {
                         let _ = access.try_send(settings);
+                        viewer_context.request_repaint();
+                    } else if let Some(json) = line.strip_prefix("peer ")
+                        && let Ok(report) = serde_json::from_str(json)
+                    {
+                        let _ = stats.try_send(report);
                         viewer_context.request_repaint();
                     }
                 }
@@ -78,12 +99,37 @@ impl Engine {
             last_error: None,
             viewer: None,
             viewer_access,
+            stats_updates,
+            stats: HashMap::new(),
         })
     }
 
     pub fn update(&mut self) -> Result<bool> {
         if let Ok(access) = self.viewer_access.try_recv() {
             self.viewer = Some(access);
+        }
+        for report in self.stats_updates.try_iter() {
+            let sampled = Instant::now();
+            let (send_rate, receive_rate) =
+                self.stats.get(&report.name).map_or((0.0, 0.0), |before| {
+                    let span = sampled
+                        .duration_since(before.sampled)
+                        .as_secs_f64()
+                        .max(0.1);
+                    (
+                        report.sent.saturating_sub(before.report.sent) as f64 / span,
+                        report.received.saturating_sub(before.report.received) as f64 / span,
+                    )
+                });
+            self.stats.insert(
+                report.name.clone(),
+                Counters {
+                    sampled,
+                    report,
+                    send_rate,
+                    receive_rate,
+                },
+            );
         }
         for line in self.incoming.try_iter() {
             if let Some(rest) = line.strip_prefix("peer connected: ")
@@ -92,6 +138,7 @@ impl Engine {
                 self.peers.insert(name.to_owned());
             } else if let Some(name) = line.strip_prefix("peer disconnected: ") {
                 self.peers.remove(name);
+                self.stats.remove(name);
             } else if let Some(message) = line.strip_prefix("SuperFlow Rust preview: ") {
                 self.last_error = Some(message.to_owned());
             }
@@ -100,12 +147,20 @@ impl Engine {
     }
 
     pub fn focus(&mut self, name: &str) -> Result<()> {
+        self.send(&serde_json::json!({ "focus": name }))
+    }
+
+    pub fn set_gain(&mut self, device: &str, gain: f64, save: bool) -> Result<()> {
+        self.send(&serde_json::json!({ "device": device, "gain": gain, "save": save }))
+    }
+
+    fn send(&mut self, message: &impl serde::Serialize) -> Result<()> {
         let input = self
             .process
             .stdin
             .as_mut()
             .context("sharing process is unavailable")?;
-        serde_json::to_writer(&mut *input, &serde_json::json!({ "focus": name }))?;
+        serde_json::to_writer(&mut *input, message)?;
         input.write_all(b"\n")?;
         Ok(())
     }

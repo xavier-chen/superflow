@@ -28,6 +28,7 @@ pub struct Router {
     config: Audio,
     sources: Mutex<HashMap<(Arc<str>, Channel), Source>>,
     peers: Mutex<HashMap<Arc<str>, bool>>,
+    gains: Mutex<HashMap<String, f64>>,
     plan: watch::Sender<Option<Codec>>,
     packets: broadcast::Sender<Bytes>,
 }
@@ -37,6 +38,7 @@ impl Router {
         let (packets, _) = broadcast::channel(8);
         let (plan, _) = watch::channel(None);
         let router = Arc::new(Self {
+            gains: Mutex::new(config.gains.clone()),
             config,
             sources: Mutex::new(HashMap::new()),
             peers: Mutex::new(HashMap::new()),
@@ -80,6 +82,13 @@ impl Router {
         let mut peers = self.peers.lock().expect("audio peers");
         if peers.remove(peer).is_some() {
             self.update_plan(&peers);
+        }
+    }
+
+    pub fn set_gain(&self, peer: String, gain: f64) {
+        let mut gains = self.gains.lock().expect("audio volumes");
+        if gains.len() < 64 || gains.contains_key(&peer) {
+            gains.insert(peer, gain);
         }
     }
 
@@ -233,12 +242,13 @@ impl Router {
 
     fn mix(&self, channel: Channel, now: Instant, block: &mut [u8; PCM_BYTES]) {
         let mut mixed = [0.0; PCM_SAMPLES];
+        let gains = self.gains.lock().expect("audio volumes");
         for ((peer, kind), source) in self.sources.lock().expect("audio sources").iter_mut() {
             if *kind != channel {
                 continue;
             }
             let gain = if channel == Channel::System {
-                self.config.gains.get(&**peer).copied().unwrap_or(1.0)
+                gains.get(&**peer).copied().unwrap_or(1.0)
             } else {
                 1.0
             };

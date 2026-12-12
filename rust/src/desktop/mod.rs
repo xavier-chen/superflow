@@ -1,3 +1,4 @@
+mod advanced;
 mod engine;
 mod install;
 mod media;
@@ -142,6 +143,12 @@ struct AudioDevice {
     name: String,
 }
 
+struct GainEditor {
+    peer: String,
+    gain: f64,
+    before_mute: f64,
+}
+
 #[derive(PartialEq, Eq)]
 enum Page {
     Workspace,
@@ -165,9 +172,12 @@ struct Desktop {
     invitation: String,
     status: Option<(bool, String)>,
     layout: Option<Vec<Screen>>,
+    advanced: Option<advanced::Advanced>,
     media_picker: Option<media::Picker>,
     audio_devices: Option<Vec<AudioDevice>>,
     audio_draft: Option<crate::config::Audio>,
+    gain: Option<GainEditor>,
+    resume: bool,
     refreshed_at: Instant,
 }
 
@@ -189,6 +199,7 @@ impl Desktop {
         let tray = Tray::start(dispatch, chinese).ok();
         let tray_ready = tray.is_some();
         let background = background && profile.is_some();
+        let resume = path.with_extension("desktop-resume").is_file();
         let mut app = Self {
             path,
             profile,
@@ -205,12 +216,15 @@ impl Desktop {
             invitation: String::new(),
             status: None,
             layout: None,
+            advanced: None,
             media_picker: None,
             audio_devices: None,
             audio_draft: None,
+            gain: None,
+            resume,
             refreshed_at: Instant::now(),
         };
-        if background {
+        if background || resume {
             app.toggle(context);
         }
         app
@@ -254,12 +268,25 @@ impl Desktop {
             let mut profile = settings::new_profile(mode, name, settings::DEFAULT_LISTEN.into())?;
             profile.clipboard = true;
             profile.audio.codec = AudioCodec::Auto;
+            #[cfg(target_os = "linux")]
+            if env::var_os("WAYLAND_DISPLAY").is_some() {
+                profile.input_devices = advanced::detect_devices();
+                profile.input = !profile.input_devices.is_empty()
+                    && profile
+                        .input_devices
+                        .iter()
+                        .all(|path| fs::File::open(path).is_ok())
+                    && OpenOptions::new().write(true).open("/dev/uinput").is_ok()
+                    && env::var_os("DISPLAY").is_some();
+            }
             if mode == Mode::Node {
                 settings::pair_invitation(&mut profile, self.invitation.trim(), None)?;
             }
             settings::save_new(&self.path, &profile)?;
             self.profile = Some(profile);
             self.invitation.clear();
+            fs::write(self.path.with_extension("desktop-resume"), b"enabled\n")?;
+            self.resume = true;
             Ok(())
         })();
         self.set_status(result);
@@ -379,6 +406,12 @@ impl Desktop {
         let running = self.engine.is_some();
         let hub = profile.mode == Mode::Hub;
         let laptop = profile.name.clone();
+        let traffic = self.engine.as_ref().map(|engine| {
+            let (tx, rx) = engine.stats.values().fold((0.0, 0.0), |(tx, rx), peer| {
+                (tx + peer.send_rate, rx + peer.receive_rate)
+            });
+            format!("↑ {}  ↓ {}", rate(tx), rate(rx))
+        });
         card().show(ui, |ui| {
             ui.horizontal(|ui| {
                 let color = if online != 0 { LIVE } else { SECONDARY };
@@ -397,6 +430,11 @@ impl Desktop {
                         })
                         .color(SECONDARY),
                     );
+                    if let Some(traffic) = &traffic
+                        && online > 0
+                    {
+                        ui.label(RichText::new(traffic).size(12.0).color(SECONDARY));
+                    }
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let label = if running {
@@ -529,9 +567,26 @@ impl Desktop {
             } else {
                 Sense::hover()
             };
+            let tooltip = self
+                .engine
+                .as_ref()
+                .and_then(|engine| engine.stats.get(&screen.name))
+                .map_or_else(
+                    || screen.name.clone(),
+                    |stats| {
+                        format!(
+                            "{}\n{} {:.1} ms\n↑ {}  ↓ {}",
+                            screen.name,
+                            self.text("Round trip", "往返"),
+                            stats.latency(),
+                            rate(stats.send_rate),
+                            rate(stats.receive_rate)
+                        )
+                    },
+                );
             if ui
                 .interact(card, ui.scope_id().with(&screen.name), sense)
-                .on_hover_text(&screen.name)
+                .on_hover_text(tooltip)
                 .clicked()
             {
                 focused = Some(screen.name.clone());
@@ -548,6 +603,13 @@ impl Desktop {
                 let changed_input = ui
                     .checkbox(&mut input, self.text("Keyboard and mouse", "键盘和鼠标"))
                     .changed();
+                #[cfg(target_os = "macos")]
+                if input && !crate::macos::input_permitted() {
+                    ui.label(self.text(
+                        "Allow Accessibility and Input Monitoring, then restart sharing.",
+                        "请开启辅助功能和输入监控权限，再重新启动共享。",
+                    ));
+                }
                 let changed_clipboard = ui
                     .checkbox(&mut clipboard, self.text("Text clipboard", "文本剪贴板"))
                     .changed();
@@ -557,6 +619,34 @@ impl Desktop {
                         profile.clipboard = clipboard;
                     });
                 }
+            }
+            if ui
+                .button(self.text("Advanced input settings", "高级输入设置"))
+                .clicked()
+            {
+                self.advanced = self.profile.as_ref().map(advanced::Advanced::new);
+            }
+            if ui
+                .checkbox(
+                    &mut self.resume,
+                    if self.chinese {
+                        "打开时恢复共享"
+                    } else {
+                        "Restore sharing when opened"
+                    },
+                )
+                .changed()
+            {
+                let flag = self.path.with_extension("desktop-resume");
+                let result = if self.resume {
+                    fs::write(flag, b"enabled\n")
+                } else {
+                    match fs::remove_file(flag) {
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+                        result => result,
+                    }
+                };
+                self.set_status(result.map_err(Into::into));
             }
             ui.add_space(17.0);
             self.language(ui);
@@ -714,6 +804,82 @@ impl Desktop {
         if save {
             self.edit_profile(ui.ctx(), |profile| profile.audio = audio);
         }
+        self.volume(ui);
+    }
+
+    fn volume(&mut self, ui: &mut egui::Ui) {
+        let (Some(engine), Some(profile)) = (&mut self.engine, &self.profile) else {
+            return;
+        };
+        let Some(first) = engine.peers.first() else {
+            return;
+        };
+        let mut gain = self
+            .gain
+            .take()
+            .filter(|gain| engine.peers.contains(&gain.peer))
+            .unwrap_or_else(|| {
+                let stored = profile.audio.gains.get(first).copied().unwrap_or(1.0);
+                GainEditor {
+                    peer: first.clone(),
+                    gain: stored,
+                    before_mute: stored.max(0.01),
+                }
+            });
+        let mut result = Ok(());
+        ui.add_space(12.0);
+        card().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(if self.chinese {
+                    "设备音量"
+                } else {
+                    "Device volume"
+                });
+                let previous = gain.peer.clone();
+                egui::ComboBox::from_id_salt("gain peer")
+                    .selected_text(&gain.peer)
+                    .show_ui(ui, |ui| {
+                        for peer in &engine.peers {
+                            ui.selectable_value(&mut gain.peer, peer.clone(), peer);
+                        }
+                    });
+                if gain.peer != previous {
+                    gain.gain = profile.audio.gains.get(&gain.peer).copied().unwrap_or(1.0);
+                    gain.before_mute = gain.gain.max(0.01);
+                }
+                let mut percent = (gain.gain * 100.0).round() as u32;
+                let volume = ui.add(egui::Slider::new(&mut percent, 0..=200).suffix("%"));
+                if volume.changed() || volume.drag_stopped() {
+                    gain.gain = f64::from(percent) / 100.0;
+                    result = engine.set_gain(
+                        &gain.peer,
+                        gain.gain,
+                        volume.drag_stopped() || !volume.dragged(),
+                    );
+                }
+                if ui
+                    .button(match (self.chinese, gain.gain == 0.0) {
+                        (true, true) => "取消静音",
+                        (true, false) => "静音",
+                        (false, true) => "Unmute",
+                        (false, false) => "Mute",
+                    })
+                    .clicked()
+                {
+                    if gain.gain > 0.0 {
+                        gain.before_mute = gain.gain;
+                        gain.gain = 0.0;
+                    } else {
+                        gain.gain = gain.before_mute;
+                    }
+                    result = engine.set_gain(&gain.peer, gain.gain, true);
+                }
+            });
+        });
+        self.gain = Some(gain);
+        if let Err(error) = result {
+            self.status = Some((true, error.to_string()));
+        }
     }
 
     fn layout_editor(&mut self, context: &UiContext) {
@@ -727,8 +893,12 @@ impl Desktop {
             .collapsible(false)
             .open(&mut keep)
             .show(context, |ui| {
+                if drag_layout(ui, &mut layout) {
+                    ui.label(self.text("That position is occupied", "该位置已有设备"));
+                }
+                ui.add_space(9.0);
                 egui::ScrollArea::vertical()
-                    .max_height(300.0)
+                    .max_height(150.0)
                     .show(ui, |ui| {
                         egui::Grid::new("layout")
                             .num_columns(3)
@@ -760,6 +930,14 @@ impl Desktop {
         } else if keep {
             self.layout = Some(layout);
         }
+    }
+}
+
+fn rate(bytes_per_second: f64) -> String {
+    if bytes_per_second >= 1_000_000.0 {
+        format!("{:.1} MB/s", bytes_per_second / 1_000_000.0)
+    } else {
+        format!("{:.1} kB/s", bytes_per_second / 1000.0)
     }
 }
 
@@ -852,6 +1030,14 @@ impl eframe::App for Desktop {
                 }
             });
         self.layout_editor(ui.ctx());
+        if let Some(mut advanced) = self.advanced.take() {
+            let (keep, save) = advanced.show(ui.ctx(), self.chinese);
+            if save {
+                self.edit_profile(ui.ctx(), |profile| advanced.apply(profile));
+            } else if keep {
+                self.advanced = Some(advanced);
+            }
+        }
         if let (Some(mut picker), Some(engine)) = (self.media_picker.take(), &self.engine)
             && picker.show(ui.ctx(), engine, self.chinese)
         {
@@ -984,4 +1170,93 @@ fn configure(context: &UiContext) {
         }
         context.set_fonts(fonts);
     }
+}
+
+fn drag_layout(ui: &mut egui::Ui, screens: &mut [Screen]) -> bool {
+    if screens.is_empty() {
+        return false;
+    }
+    let (mut min_x, mut max_x, mut min_y, mut max_y) =
+        (screens[0].x, screens[0].x, screens[0].y, screens[0].y);
+    for screen in screens.iter() {
+        min_x = min_x.min(screen.x);
+        max_x = max_x.max(screen.x);
+        min_y = min_y.min(screen.y);
+        max_y = max_y.max(screen.y);
+    }
+    let cols = (i64::from(max_x) - i64::from(min_x) + 3) as f32;
+    let rows = (i64::from(max_y) - i64::from(min_y) + 3) as f32;
+    let width = (540.0 / cols).min(128.0);
+    let height = (222.0 / rows).min(70.0);
+    if width < 32.0 || height < 26.0 {
+        return false;
+    }
+    let (canvas, _) =
+        ui.allocate_exact_size(Vec2::new(width * cols, height * rows), Sense::hover());
+    let painter = ui.painter_at(canvas);
+    painter.rect_filled(canvas, 8, BACKGROUND);
+    let mut candidate = None;
+    for (index, screen) in screens.iter().enumerate() {
+        let col = (i64::from(screen.x) - i64::from(min_x) + 1) as f32;
+        let row = (i64::from(screen.y) - i64::from(min_y) + 1) as f32;
+        let center = canvas.min + Vec2::new((col + 0.5) * width, (row + 0.5) * height);
+        let tile = egui::Rect::from_center_size(center, Vec2::new(width - 8.0, height - 8.0));
+        let id = ui.make_persistent_id(("screen drag", &screen.name));
+        let response = ui.interact(tile, id, Sense::drag());
+        let mut moved = Vec2::ZERO;
+        if response.drag_started()
+            && let Some(origin) = ui.input(|input| input.pointer.press_origin())
+        {
+            ui.ctx().data_mut(|data| data.insert_temp(id, origin));
+        }
+        if (response.dragged() || response.drag_stopped())
+            && let (Some(pointer), Some(origin)) = (
+                response.interact_pointer_pos(),
+                ui.ctx().data(|data| data.get_temp::<egui::Pos2>(id)),
+            )
+        {
+            let delta = pointer - origin;
+            let (x, y) = (
+                (delta.x / width).round() as i32,
+                (delta.y / height).round() as i32,
+            );
+            moved = Vec2::new(x as f32 * width, y as f32 * height);
+            if response.drag_stopped() {
+                candidate = Some((
+                    index,
+                    screen.x.saturating_add(x),
+                    screen.y.saturating_add(y),
+                ));
+                ui.ctx().data_mut(|data| data.remove::<egui::Pos2>(id));
+            }
+        }
+        painter.rect(
+            tile.translate(moved),
+            7,
+            PAPER,
+            Stroke::new(1.0, ACCENT),
+            egui::StrokeKind::Inside,
+        );
+        let count = ((width - 14.0) / 8.0) as usize;
+        let label: String = screen.name.chars().take(count).collect();
+        painter.text(
+            center + moved,
+            egui::Align2::CENTER_CENTER,
+            label,
+            egui::FontId::proportional(12.0),
+            INK,
+        );
+    }
+    if let Some((index, x, y)) = candidate {
+        if screens
+            .iter()
+            .enumerate()
+            .any(|(other, screen)| other != index && (screen.x, screen.y) == (x, y))
+        {
+            return true;
+        }
+        screens[index].x = x;
+        screens[index].y = y;
+    }
+    false
 }

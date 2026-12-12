@@ -438,6 +438,14 @@ async fn serve(
         _ = shutdown.wait_for(|stop| *stop) => Ok(()),
         _ = stop_rx.wait_for(|stop| *stop) => Err(anyhow!("input queue overflow")),
         _ = connection.closed() => Ok(()),
+        result = async {
+            let mut clock = time::interval(Duration::from_millis(500));
+            clock.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+            loop {
+                clock.tick().await;
+                relay::report(&peer, &connection);
+            }
+        }, if services.relay.is_some() => result,
         result = async { windows.expect("window sharing enabled").accept(&connection).await },
             if window && windows.is_some() => result,
         result = async {
@@ -608,6 +616,7 @@ async fn dial(endpoint: Endpoint, address: String) -> Option<Connection> {
 pub struct RunOptions {
     pub discover: bool,
     pub desktop: bool,
+    pub window_input: bool,
 }
 
 pub async fn run(
@@ -643,7 +652,7 @@ pub async fn run(
         input,
         clipboard,
         audio,
-        windows: windowshare::Service::new(discover, profile.input),
+        windows: windowshare::Service::new(discover, options.window_input),
         relay: registry,
     };
     match profile.mode {

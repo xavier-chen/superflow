@@ -182,6 +182,14 @@ fn run() -> Result<()> {
     );
     profile.input &= !args.no_input;
     profile.clipboard &= !args.no_clipboard;
+    let window_input = profile.input;
+    #[cfg(target_os = "macos")]
+    if profile.input && !args.probe && !macos::input_permitted() {
+        profile.input = false;
+        eprintln!(
+            "input unavailable: Allow SuperFlow in Accessibility and Input Monitoring, then restart sharing."
+        );
+    }
     if args.probe {
         profile.storage_path = None;
         match profile.mode {
@@ -205,16 +213,28 @@ fn run() -> Result<()> {
         .enable_all()
         .build()?;
     let (stop, shutdown) = watch::channel(false);
+    let live_audio: Arc<Mutex<Option<Arc<audio::Router>>>> = Arc::new(Mutex::new(None));
     if args.parent_watch {
         let stop = stop.clone();
         let input = input.clone();
+        let profile_path = args.config.clone();
+        let profile_id = profile.id.clone();
+        let live_audio = live_audio.clone();
         std::thread::Builder::new()
             .name("superflow-parent".into())
             .spawn(move || {
                 use std::io::{BufRead, BufReader, Read};
                 #[derive(serde::Deserialize)]
-                struct FocusRequest {
-                    focus: String,
+                #[serde(untagged)]
+                enum DesktopRequest {
+                    Focus {
+                        focus: String,
+                    },
+                    Volume {
+                        device: String,
+                        gain: f64,
+                        save: bool,
+                    },
                 }
                 let mut input_pipe = BufReader::new(std::io::stdin().lock());
                 loop {
@@ -224,11 +244,28 @@ fn run() -> Result<()> {
                         Ok(1..=1023) => {}
                         _ => break,
                     }
-                    if let Ok(request) = serde_json::from_slice::<FocusRequest>(&request) {
-                        input
-                            .lock()
-                            .expect("input state")
-                            .focus_desktop(&request.focus);
+                    match serde_json::from_slice::<DesktopRequest>(&request) {
+                        Ok(DesktopRequest::Focus { focus }) => {
+                            input.lock().expect("input state").focus_desktop(&focus);
+                        }
+                        Ok(DesktopRequest::Volume { device, gain, save })
+                            if config::valid_name(&device) && (0.0..=2.0).contains(&gain) =>
+                        {
+                            if let Some(audio) = live_audio.lock().expect("audio router").as_ref() {
+                                audio.set_gain(device.clone(), gain);
+                            }
+                            if save
+                                && let Err(error) = settings::remember_gain(
+                                    &profile_path,
+                                    &profile_id,
+                                    &device,
+                                    gain,
+                                )
+                            {
+                                eprintln!("could not save device volume: {error}");
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 stop.send_replace(true);
@@ -263,6 +300,9 @@ fn run() -> Result<()> {
                     audio::Router::start(profile.audio.clone(), shutdown.clone());
                 (Some(audio), workers)
             };
+            if args.parent_watch {
+                *live_audio.lock().expect("audio router") = audio.clone();
+            }
             let result = session::run(
                 profile,
                 input,
@@ -273,6 +313,7 @@ fn run() -> Result<()> {
                 session::RunOptions {
                     discover: !probe,
                     desktop: args.parent_watch,
+                    window_input,
                 },
             )
             .await;

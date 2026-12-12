@@ -20,7 +20,10 @@ rust/target/release/superflow-rust ui
 ```
 
 The desktop preview can create or join a workspace, manage devices and audio
-routes, and switch between English and Simplified Chinese. Closing the
+routes, and switch between English and Simplified Chinese. Drag devices in
+the layout editor to set their positions. The workspace shows round-trip
+latency and transfer rates, and connected peers have individual system
+sound volume controls. Closing the
 workspace window keeps sharing active when a tray is available. Use the
 tray menu to reopen it or quit. The desktop build also supports the existing
 headless commands for testing and background nodes.

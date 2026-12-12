@@ -501,6 +501,10 @@ fn set_background_cursor(enabled: bool) -> bool {
     }
 }
 
+pub fn input_permitted() -> bool {
+    unsafe { AXIsProcessTrusted() != 0 && CGPreflightListenEventAccess() }
+}
+
 pub fn run(
     input: Shared,
     stop: watch::Receiver<bool>,
@@ -508,7 +512,7 @@ pub fn run(
     ready: tokio::sync::oneshot::Sender<()>,
 ) -> Result<()> {
     ensure!(
-        unsafe { AXIsProcessTrusted() } != 0 && unsafe { CGPreflightListenEventAccess() },
+        input_permitted(),
         "SuperFlow needs Accessibility and Input Monitoring to run the Mac preview"
     );
     let mut state = Box::new(TapState {
