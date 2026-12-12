@@ -1007,6 +1007,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxideav-h264"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2f504d8bac39342a928b0744555ccfed0784ba0dc6ae81532d1823c9cc0770a1"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "parking_lot"
 version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1495,6 +1504,7 @@ dependencies = [
  "hostname",
  "if-addrs",
  "libc",
+ "oxideav-h264",
  "quinn",
  "rcgen",
  "rtrb",

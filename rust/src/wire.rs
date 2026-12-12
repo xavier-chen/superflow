@@ -109,6 +109,12 @@ pub struct Hello {
     pub focus_ack: bool,
     #[serde(default)]
     pub peer_input: bool,
+    #[serde(default)]
+    pub window: bool,
+    #[serde(default)]
+    pub window_browser: bool,
+    #[serde(default)]
+    pub window_scopes: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub screen_pair: Vec<Screen>,
 }

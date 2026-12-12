@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/binary"
+	"image"
 	"math"
 	"os"
 	"os/exec"
@@ -23,6 +24,7 @@ import (
 	"superflow.local/superflow/internal/config"
 	"superflow.local/superflow/internal/discovery"
 	"superflow.local/superflow/internal/transport"
+	"superflow.local/superflow/internal/windowshare"
 	"superflow.local/superflow/internal/wire"
 )
 
@@ -586,6 +588,118 @@ func TestRustClipboardInterop(t *testing.T) {
 		time.Sleep(25 * time.Millisecond)
 	}
 	quiet()
+}
+
+func TestRustLinuxWindowShare(t *testing.T) {
+	binary := os.Getenv("SUPERFLOW_RUST_BINARY")
+	if binary == "" || os.Getenv("SUPERFLOW_RUST_WINDOW_X11") != "1" {
+		t.Skip("run the H.264 window fixture in isolated Xvfb")
+	}
+	if runtime.GOOS != "linux" || os.Getenv("DISPLAY") == "" {
+		t.Fatal("the fixture requires an isolated Linux X11 display")
+	}
+	x, err := xgb.NewConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer x.Close()
+	setup := xproto.Setup(x).DefaultScreen(x)
+	window, err := xproto.NewWindowId(x)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := xproto.CreateWindowChecked(x, setup.RootDepth, window, setup.Root,
+		50, 60, 320, 240, 0, xproto.WindowClassInputOutput, setup.RootVisual,
+		xproto.CwBackPixel, []uint32{0xde3926}).Check(); err != nil {
+		t.Fatal(err)
+	}
+	title := "Rust Shared Test Window"
+	if err := xproto.ChangePropertyChecked(x, xproto.PropModeReplace, window, xproto.AtomWmName,
+		xproto.AtomString, 8, uint32(len(title)), []byte(title)).Check(); err != nil {
+		t.Fatal(err)
+	}
+	name := "_NET_CLIENT_LIST"
+	atom, err := xproto.InternAtom(x, false, uint16(len(name)), name).Reply()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var listed [4]byte
+	xgb.Put32(listed[:], uint32(window))
+	if err := xproto.ChangePropertyChecked(x, xproto.PropModeReplace, setup.Root, atom.Atom,
+		xproto.AtomWindow, 32, 1, listed[:]).Check(); err != nil {
+		t.Fatal(err)
+	}
+	if err := xproto.MapWindowChecked(x, window).Check(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	hub, err := config.New("hub", "Window Rust")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub.Input = false
+	hub.Listen = "127.0.0.1:0"
+	logs := startRust(t, ctx, binary, hub, "", true)
+	address := expectLog(t, ctx, logs, "Rust input hub listening on ")
+	code, err := hub.Code()
+	if err != nil {
+		t.Fatal(err)
+	}
+	node, err := config.New("node", "Viewer Go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	node.Input = false
+	if err := node.Pair(code, address); err != nil {
+		t.Fatal(err)
+	}
+	peer, err := transport.Dial(ctx, node, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	expectLog(t, ctx, logs, "peer connected: Viewer Go")
+	if !peer.Peer.WindowBrowser || !peer.Peer.WindowScopes {
+		t.Fatal("Rust did not advertise window and display capture")
+	}
+	stream, err := peer.OpenWindow(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windowshare.Stop(stream)
+	targets, err := windowshare.Browse(stream, windowshare.ApplicationWindows)
+	if err != nil || len(targets) != 1 || targets[0].ID != uint32(window) || targets[0].Title != title {
+		t.Fatalf("Rust returned invalid X11 targets %+v: %v", targets, err)
+	}
+	offer, err := windowshare.RequestTarget(stream, windowshare.TargetRequest{ID: uint32(window)}, windowshare.ApplicationWindows)
+	if err != nil || offer.Title != title {
+		t.Fatalf("Rust did not offer the selected window: %v", err)
+	}
+	if err := windowshare.SendCommand(stream, windowshare.Command{Kind: "view", Viewport: windowshare.Viewport{
+		Width: 160, Height: 120, PixelWidth: 160, PixelHeight: 120,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	done, stop := context.WithCancel(ctx)
+	defer stop()
+	var received *image.RGBA
+	err = windowshare.Receive(done, stream, windowshare.Callbacks{
+		Frame: func(layout windowshare.Layout, frame *image.RGBA) {
+			received = frame
+			stop()
+		},
+	})
+	if received == nil {
+		t.Fatalf("Go did not decode a Rust H.264 frame: %v", err)
+	}
+	if received.Bounds().Dx() != 160 || received.Bounds().Dy() != 120 {
+		t.Fatalf("the encoded frame does not fit the viewport: %v", received.Bounds())
+	}
+	pixel := received.RGBAAt(80, 60)
+	if pixel.R < 150 || pixel.G > 130 || pixel.B > 110 {
+		t.Fatalf("decoded image does not contain the selected X11 window: %v", pixel)
+	}
 }
 
 func expectRejected(t *testing.T, ctx context.Context, profile *config.Config) {

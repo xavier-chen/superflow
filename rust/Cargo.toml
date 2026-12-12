@@ -34,7 +34,8 @@ libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 cpal = { version = "0.18.2", features = ["pulseaudio"] }
-x11rb = { version = "0.13", features = ["xfixes", "xinput", "xtest"] }
+oxideav-h264 = { version = "0.2", default-features = false }
+x11rb = { version = "0.13", features = ["composite", "image", "xfixes", "xinput", "xtest"] }
 
 [target.'cfg(windows)'.dependencies]
 cpal = "0.18.2"

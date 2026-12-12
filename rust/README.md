@@ -3,7 +3,9 @@
 The Rust preview exchanges keyboard, mouse, clipboard text, system audio, and
 microphone audio with the v2 Go build. It has native input and audio backends
 for macOS, Linux X11, and Windows. Windows currently has build coverage.
-Screen sharing and the desktop app are available in the Go build.
+On Linux X11, the Rust preview can send a window or a display to a paired
+Go viewer over H.264. The Rust sender currently supports viewing with
+resolution matching. The Go desktop app provides the viewer.
 
 ## Create a workspace
 
@@ -105,6 +107,10 @@ as a test fixture and checks that text reaches either side without echoing
 back to the sender. The audio fixture sends a synthetic system audio signal
 from Rust to Go and a synthetic microphone signal from Go to Rust using
 PCM and Opus.
+
+Set `SUPERFLOW_RUST_WINDOW_X11=1` in the isolated Xvfb environment to verify
+that the Go viewer can decode a Rust H.264 capture of a selected window at
+the requested size.
 
 Set `SUPERFLOW_RUST_DISCOVERY=1` in a test environment with an isolated
 multicast-capable network to test discovery with the Go build.

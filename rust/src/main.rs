@@ -11,6 +11,8 @@ mod session;
 mod settings;
 #[cfg(windows)]
 mod windows;
+#[cfg_attr(not(target_os = "linux"), path = "windowshare/unsupported.rs")]
+mod windowshare;
 mod wire;
 
 use anyhow::{Context, Result, bail, ensure};

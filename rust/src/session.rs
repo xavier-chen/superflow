@@ -3,7 +3,7 @@ use crate::{
     config::{Mode, Profile, Screen},
     discovery,
     input::{Link, Shared},
-    settings,
+    settings, windowshare,
     wire::{self, ClipboardText, Event, Hello, Kind},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -120,7 +120,7 @@ impl ServerCertVerifier for PinnedCertificate {
 
 fn transport() -> Arc<TransportConfig> {
     let mut config = TransportConfig::default();
-    config.max_concurrent_bidi_streams(3_u32.into());
+    config.max_concurrent_bidi_streams(6_u32.into());
     config.max_concurrent_uni_streams(0_u32.into());
     config.max_idle_timeout(Some(
         Duration::from_secs(4).try_into().expect("4s QUIC timeout"),
@@ -181,7 +181,7 @@ fn client_config(profile: &Profile) -> Result<quinn::ClientConfig> {
     Ok(config)
 }
 
-fn local_hello(profile: &Profile) -> Hello {
+fn local_hello(profile: &Profile, share: bool) -> Hello {
     Hello {
         version: wire::VERSION,
         id: profile.id.clone(),
@@ -190,6 +190,9 @@ fn local_hello(profile: &Profile) -> Hello {
         codecs: vec!["opus".into(), "pcm".into()],
         focus_ack: true,
         peer_input: profile.input,
+        window: share,
+        window_browser: share,
+        window_scopes: share,
         screen_pair: Vec::new(),
     }
 }
@@ -218,6 +221,7 @@ struct Session {
     opus: bool,
     layout: Vec<Screen>,
     input_enabled: bool,
+    window: bool,
     send: SendStream,
     receive: RecvStream,
     clipboard_send: SendStream,
@@ -275,8 +279,9 @@ async fn authenticate(
     profile: &Profile,
     peer_filter: Option<&str>,
     directory: Option<&SharedDirectory>,
+    share: bool,
 ) -> Result<Session> {
-    let mut hello = local_hello(profile);
+    let mut hello = local_hello(profile, share);
     let (send, receive, peer, layout, lease) = match profile.mode {
         Mode::Hub => {
             let (mut send, mut receive) = connection.accept_bi().await?;
@@ -331,6 +336,7 @@ async fn authenticate(
     Ok(Session {
         opus: peer.codecs.iter().any(|codec| codec == "opus"),
         input_enabled: profile.input && peer.peer_input && peer.focus_ack,
+        window: peer.window,
         peer: peer.name,
         layout,
         send,
@@ -370,6 +376,7 @@ async fn serve(
     input: &Shared,
     clipboard: Option<&clipboard::Bridge>,
     audio: Option<&audio::Router>,
+    windows: Option<&windowshare::Service>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     let Session {
@@ -377,6 +384,7 @@ async fn serve(
         opus,
         layout,
         input_enabled,
+        window,
         mut send,
         mut receive,
         mut clipboard_send,
@@ -409,6 +417,8 @@ async fn serve(
         _ = shutdown.wait_for(|stop| *stop) => Ok(()),
         _ = stop_rx.wait_for(|stop| *stop) => Err(anyhow!("input queue overflow")),
         _ = connection.closed() => Ok(()),
+        result = async { windows.expect("window sharing enabled").accept(&connection).await },
+            if window && windows.is_some() => result,
         result = async {
             loop {
                 let event = wire::read::<Event>(&mut receive).await?.validate()?;
@@ -518,6 +528,7 @@ async fn connect(
     profile: &Profile,
     peer_filter: Option<&str>,
     browser: &discovery::Browser,
+    share: bool,
 ) -> Result<(Connection, Session)> {
     let mut unique = HashSet::new();
     let candidates = browser
@@ -544,7 +555,7 @@ async fn connect(
         };
         match time::timeout(
             HANDSHAKE,
-            authenticate(&connection, profile, peer_filter, None),
+            authenticate(&connection, profile, peer_filter, None, share),
         )
         .await
         {
@@ -581,6 +592,7 @@ pub async fn run(
     peer_filter: Option<String>,
     discover: bool,
 ) -> Result<()> {
+    let windows = windowshare::Service::new(discover);
     match profile.mode {
         Mode::Hub => {
             let address = if profile.listen.starts_with(':') {
@@ -624,12 +636,22 @@ pub async fn run(
                     incoming.refuse();
                     continue;
                 }
-                let (profile, directory, input, clipboard, audio, peer_filter, mut shutdown) = (
+                let (
+                    profile,
+                    directory,
+                    input,
+                    clipboard,
+                    audio,
+                    windows,
+                    peer_filter,
+                    mut shutdown,
+                ) = (
                     profile.clone(),
                     directory.clone(),
                     input.clone(),
                     clipboard.clone(),
                     audio.clone(),
+                    windows.clone(),
                     peer_filter.clone(),
                     shutdown.clone(),
                 );
@@ -641,6 +663,7 @@ pub async fn run(
                             &profile,
                             peer_filter.as_deref(),
                             Some(&directory),
+                            windows.is_some(),
                         )
                         .await
                         {
@@ -663,6 +686,7 @@ pub async fn run(
                                 &input,
                                 clipboard.as_ref(),
                                 audio.as_deref(),
+                                windows.as_ref(),
                                 shutdown,
                             )
                             .await
@@ -697,7 +721,7 @@ pub async fn run(
             loop {
                 let result = tokio::select! {
                     _ = shutdown.wait_for(|stop| *stop) => break,
-                    result = connect(&endpoint, &profile, peer_filter.as_deref(), &browser) => result,
+                    result = connect(&endpoint, &profile, peer_filter.as_deref(), &browser, windows.is_some()) => result,
                 };
                 match result {
                     Ok((connection, session)) => {
@@ -707,6 +731,7 @@ pub async fn run(
                             &input,
                             clipboard.as_ref(),
                             audio.as_deref(),
+                            windows.as_ref(),
                             shutdown.clone(),
                         )
                         .await
