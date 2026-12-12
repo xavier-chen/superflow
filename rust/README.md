@@ -10,7 +10,8 @@ or displays from a paired Go or Rust hub.
 On macOS 14.2 or later, the Rust preview can send a window or display using
 ScreenCaptureKit. Capturing requires Screen & System Audio Recording
 permission. Accessibility permission enables input to the focused source
-and resizing for application windows.
+and resizing for application windows. The Mac uses VideoToolbox for H.264
+encoding and decoding, with a built-in software fallback. [Apple VideoToolbox](https://developer.apple.com/documentation/videotoolbox/vtcompressionsession-api-collection)
 
 ## Desktop preview
 

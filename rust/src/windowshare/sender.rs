@@ -153,6 +153,7 @@ impl Service {
     ) -> Result<()> {
         use std::sync::Mutex;
 
+        send.set_priority(-10)?;
         send_json(&mut send, OFFER, &offer).await?;
         let first = read_command(&mut receive, Duration::from_secs(50)).await?;
         let Some(initial) = first.viewport.filter(|_| first.kind == "view") else {

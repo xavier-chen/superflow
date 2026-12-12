@@ -16,6 +16,8 @@ pub struct VideoDecoder {
     state: H264CodecDecoder,
     layout: Layout,
     parameters: Vec<u8>,
+    #[cfg(target_os = "macos")]
+    native: Option<super::mac_video::NativeDecoder>,
 }
 
 impl VideoDecoder {
@@ -24,6 +26,8 @@ impl VideoDecoder {
             state: H264CodecDecoder::new(CodecId::new("h264")),
             layout,
             parameters: Vec::new(),
+            #[cfg(target_os = "macos")]
+            native: None,
         }
     }
 
@@ -60,6 +64,14 @@ impl VideoDecoder {
             );
             add_nal(&mut data, sps);
             add_nal(&mut data, pps);
+            #[cfg(target_os = "macos")]
+            {
+                self.native = super::mac_video::NativeDecoder::new(sps, pps)
+                    .map_err(|error| {
+                        eprintln!("VideoToolbox decoder unavailable: {error}");
+                    })
+                    .ok();
+            }
             self.parameters.clear();
             self.parameters.extend_from_slice(&packet[4..pps_end]);
         }
@@ -87,6 +99,21 @@ impl VideoDecoder {
             }
         }
         ensure!(slices > 0, "H.264 access unit has no picture");
+        #[cfg(target_os = "macos")]
+        if let Some(native) = &mut self.native {
+            match native.decode(self.layout, &packet[pps_end..]) {
+                Ok(pixels) => return Ok(Some(pixels)),
+                Err(error) => {
+                    eprintln!("VideoToolbox frame failed, using software decoding: {error}");
+                    self.native.take();
+                    let mut with_parameters = Vec::with_capacity(data.len() + pps_end + 8);
+                    add_nal(&mut with_parameters, &packet[4..sps_end]);
+                    add_nal(&mut with_parameters, &packet[sps_end..pps_end]);
+                    with_parameters.extend_from_slice(&data);
+                    data = with_parameters;
+                }
+            }
+        }
         // The transport already supplies complete access units. Closing this
         // one lets the decoder output it without waiting on the next packet.
         add_nal(&mut data, &[0x09, 0xf0]);

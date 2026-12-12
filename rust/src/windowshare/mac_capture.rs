@@ -1,6 +1,6 @@
 pub use super::mac_control::Bounds;
 use super::mac_control::{self, Control};
-use super::{SourceInfo, TargetKind, Viewport, encoder::VideoEncoder};
+use super::{SourceInfo, TargetKind, Viewport, mac_video::Encoder};
 use crate::wire::Event;
 use anyhow::{Context, Result, ensure};
 use block2::RcBlock;
@@ -197,7 +197,7 @@ pub struct Source {
     scale: f64,
     last_bounds: Option<Bounds>,
     control: Control,
-    encoder: Option<VideoEncoder>,
+    encoder: Option<Encoder>,
     _permit: OwnedSemaphorePermit,
 }
 
@@ -224,20 +224,13 @@ impl Source {
             .as_ref()
             .is_none_or(|encoder| encoder.size != size)
         {
-            self.encoder = Some(VideoEncoder::new(size));
+            self.encoder = Some(Encoder::new(size));
         }
         let picture = self
             .encoder
             .as_mut()
             .expect("initialized encoder")
-            .frame(|x, y| {
-                let i = y as usize * stride + x as usize * 4;
-                [
-                    i32::from(data[i + 2]),
-                    i32::from(data[i + 1]),
-                    i32::from(data[i]),
-                ]
-            })?;
+            .frame(&data, stride)?;
         Ok(Some(VideoFrame {
             size,
             picture,

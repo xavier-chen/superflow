@@ -381,11 +381,14 @@ async fn stream(
                     decoder = Some(VideoDecoder::new(layout));
                 }
                 VIDEO => {
-                    if let Some(pixels) = decoder
-                        .as_mut()
-                        .context("missing video layout")?
-                        .decode(&body)?
-                    {
+                    let mut codec = decoder.take().context("missing video layout")?;
+                    let (codec, output) = tokio::task::spawn_blocking(move || {
+                        let output = codec.decode(&body);
+                        (codec, output)
+                    })
+                    .await?;
+                    decoder = Some(codec);
+                    if let Some(pixels) = output? {
                         let mut latest = pending.lock().expect("video frame");
                         let notify = latest.replace(pixels).is_none();
                         drop(latest);
