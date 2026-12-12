@@ -1,0 +1,692 @@
+use super::{
+    BROWSE, COMMAND, LAYOUT, Layout, MAX_PIXELS, MAX_SIDE, OFFER, Offer, Request, STATUS, STREAM,
+    SourceInfo, TARGET, TARGETS, VIDEO, Viewport,
+    decoder::{Pixels, VideoDecoder},
+    read_part, send_json,
+};
+use crate::{
+    config::Profile,
+    session, settings,
+    wire::{Event, Kind},
+};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use quinn::{RecvStream, SendStream};
+use serde::Serialize;
+use std::{
+    env,
+    num::NonZeroU32,
+    path::PathBuf,
+    rc::Rc,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    sync::{mpsc, watch},
+    time,
+};
+use winit::{
+    application::ApplicationHandler,
+    dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
+    event::{MouseButton, MouseScrollDelta, WindowEvent},
+    event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy, OwnedDisplayHandle},
+    keyboard::{KeyCode, PhysicalKey},
+    window::{Window, WindowId},
+};
+
+pub fn cli() -> Result<bool> {
+    let mut args = env::args_os().skip(1);
+    let command = args.next();
+    let show = match command.as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some("window-list") => false,
+        Some("window-view") => true,
+        _ => return Ok(false),
+    };
+    let mut path = None;
+    let mut kind = String::from("window");
+    let mut id = None;
+    let mut control = false;
+    let mut resize = false;
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--config") => {
+                path = Some(PathBuf::from(args.next().context("missing profile path")?))
+            }
+            Some("--kind") => kind = option(&mut args, "source type")?,
+            Some("--id") if show => id = Some(option(&mut args, "window ID")?.parse::<u32>()?),
+            Some("--control") if show => control = true,
+            Some("--resize") if show => resize = true,
+            _ => bail!("unknown window viewer option"),
+        }
+    }
+    ensure!(
+        matches!(kind.as_str(), "window" | "display" | "all"),
+        "source type must be window, display, or all"
+    );
+    ensure!(!resize || control, "resizing requires --control");
+    let profile = Profile::load(&path.map_or_else(settings::default_path, Ok)?)?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let (connection, mut send, mut receive, targets) = runtime.block_on(browse(profile, &kind))?;
+    if show {
+        let id = id.context("select an ID from window-list")?;
+        ensure!(
+            targets.iter().any(|target| target.id == id),
+            "selected source is unavailable"
+        );
+        let offer = runtime.block_on(async {
+            send_json(
+                &mut send,
+                TARGET,
+                &Request {
+                    id,
+                    control,
+                    resize,
+                },
+            )
+            .await?;
+            let (kind, data) = read_part(&mut receive, Duration::from_secs(45)).await?;
+            ensure!(
+                kind == OFFER,
+                "the paired desktop declined the selected source"
+            );
+            let offer: Offer = serde_json::from_slice(&data)?;
+            ensure!(
+                !offer.title.is_empty() && offer.title.len() <= 512,
+                "invalid shared window title"
+            );
+            Ok::<_, anyhow::Error>(offer)
+        })?;
+        let _connection = connection;
+        play(runtime, offer, send, receive)?;
+        return Ok(true);
+    }
+    println!("{}", serde_json::to_string_pretty(&targets)?);
+    Ok(true)
+}
+
+fn option(args: &mut impl Iterator<Item = std::ffi::OsString>, name: &str) -> Result<String> {
+    args.next()
+        .with_context(|| format!("missing {name}"))?
+        .into_string()
+        .map_err(|_| anyhow!("{name} must be UTF-8"))
+}
+
+async fn browse(
+    profile: Profile,
+    kind: &str,
+) -> Result<(
+    session::ViewingSession,
+    SendStream,
+    RecvStream,
+    Vec<SourceInfo>,
+)> {
+    let connection = session::connect_viewer(profile).await?;
+    let (mut send, mut receive) = connection.connection.open_bi().await?;
+    send.write_all(&[STREAM]).await?;
+    if kind == "all" {
+        send_json(&mut send, BROWSE, &true).await?;
+    } else {
+        send_json(&mut send, BROWSE, &kind).await?;
+    }
+    let (part, body) = read_part(&mut receive, Duration::from_secs(12)).await?;
+    ensure!(
+        part == TARGETS,
+        "the paired desktop could not list shared sources"
+    );
+    let targets: Vec<SourceInfo> = serde_json::from_slice(&body)?;
+    let mut ids = std::collections::HashSet::new();
+    ensure!(
+        targets.len() <= 64
+            && targets.iter().all(|target| {
+                target.id != 0
+                    && ids.insert(target.id)
+                    && target.title.len() <= 384
+                    && (target.whole || !target.title.is_empty())
+                    && (kind == "all" || target.whole == (kind == "display"))
+            }),
+        "invalid shared window list"
+    );
+    Ok((connection, send, receive, targets))
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct RemoteAction {
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    input: Option<Event>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    viewport: Option<Viewport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    epoch: Option<u64>,
+}
+
+impl RemoteAction {
+    fn new(kind: &'static str) -> Self {
+        Self {
+            kind,
+            input: None,
+            viewport: None,
+            epoch: None,
+        }
+    }
+}
+
+enum Update {
+    Frame,
+    Status(String),
+    Error(String),
+}
+
+type PendingFrame = Arc<Mutex<Option<Pixels>>>;
+
+struct Viewer {
+    title: String,
+    controlled: bool,
+    current: Option<Pixels>,
+    pending: PendingFrame,
+    window: Option<Rc<Window>>,
+    surface: Option<softbuffer::Surface<OwnedDisplayHandle, Rc<Window>>>,
+    graphics: softbuffer::Context<OwnedDisplayHandle>,
+    viewport: watch::Sender<Option<Viewport>>,
+    actions: mpsc::Sender<RemoteAction>,
+    motion: watch::Sender<Option<RemoteAction>>,
+    cursor: Option<PhysicalPosition<f64>>,
+    error: Option<String>,
+    active: bool,
+}
+
+fn play(
+    runtime: tokio::runtime::Runtime,
+    offer: Offer,
+    send: SendStream,
+    receive: RecvStream,
+) -> Result<()> {
+    let event_loop = EventLoop::<Update>::with_user_event().build()?;
+    let graphics = softbuffer::Context::new(event_loop.owned_display_handle())
+        .map_err(|err| anyhow!("{err}"))?;
+    let proxy = event_loop.create_proxy();
+    let pending = PendingFrame::default();
+    let (viewport, sizes) = watch::channel(None);
+    let (actions, commands) = mpsc::channel(128);
+    let (motion, pointer) = watch::channel(None);
+    let worker = runtime.spawn({
+        let pending = pending.clone();
+        async move {
+            if let Err(error) =
+                stream(send, receive, sizes, commands, pointer, pending, &proxy).await
+            {
+                let _ = proxy.send_event(Update::Error(error.to_string()));
+            }
+        }
+    });
+    let mut viewer = Viewer {
+        title: offer.title,
+        controlled: offer.control,
+        current: None,
+        pending,
+        window: None,
+        surface: None,
+        graphics,
+        viewport,
+        actions,
+        motion,
+        cursor: None,
+        error: None,
+        active: false,
+    };
+    event_loop.run_app(&mut viewer)?;
+    worker.abort();
+    if let Some(error) = viewer.error {
+        bail!("{error}");
+    }
+    Ok(())
+}
+
+async fn stream(
+    mut send: SendStream,
+    mut receive: RecvStream,
+    mut sizes: watch::Receiver<Option<Viewport>>,
+    mut commands: mpsc::Receiver<RemoteAction>,
+    mut pointer: watch::Receiver<Option<RemoteAction>>,
+    pending: PendingFrame,
+    proxy: &EventLoopProxy<Update>,
+) -> Result<()> {
+    let initial = *sizes.wait_for(Option::is_some).await?;
+    send_json(
+        &mut send,
+        COMMAND,
+        &RemoteAction {
+            viewport: initial,
+            ..RemoteAction::new("view")
+        },
+    )
+    .await?;
+    let writing = async {
+        let mut ping = time::interval(Duration::from_secs(2));
+        let mut update = time::interval(Duration::from_millis(32));
+        update.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+        loop {
+            let command = tokio::select! {
+                _ = ping.tick() => RemoteAction::new("ping"),
+                command = commands.recv() => {
+                    let Some(command) = command else { return Ok(()) };
+                    command
+                }
+                _ = update.tick() => {
+                    if sizes.has_changed()? {
+                        let viewport = *sizes.borrow_and_update();
+                        RemoteAction { viewport, ..RemoteAction::new("view") }
+                    } else if pointer.has_changed()? {
+                        let Some(motion) = pointer.borrow_and_update().clone() else { continue };
+                        motion
+                    } else {
+                        continue;
+                    }
+                }
+            };
+            send_json(&mut send, COMMAND, &command).await?;
+        }
+    };
+    let reading = async {
+        let mut decoder = None;
+        let mut epoch = 0;
+        loop {
+            let (part, body) = read_part(&mut receive, Duration::from_secs(8)).await?;
+            match part {
+                LAYOUT => {
+                    let layout: Layout = serde_json::from_slice(&body)?;
+                    ensure!(
+                        layout.epoch > epoch
+                            && (2..=MAX_SIDE).contains(&layout.width)
+                            && (2..=MAX_SIDE).contains(&layout.height)
+                            && layout.width.is_multiple_of(2)
+                            && layout.height.is_multiple_of(2)
+                            && layout.width * layout.height <= MAX_PIXELS,
+                        "invalid shared window dimensions"
+                    );
+                    epoch = layout.epoch;
+                    decoder = Some(VideoDecoder::new(layout));
+                }
+                VIDEO => {
+                    if let Some(pixels) = decoder
+                        .as_mut()
+                        .context("missing video layout")?
+                        .decode(&body)?
+                    {
+                        let mut latest = pending.lock().expect("video frame");
+                        let notify = latest.replace(pixels).is_none();
+                        drop(latest);
+                        if notify && proxy.send_event(Update::Frame).is_err() {
+                            return Ok(());
+                        }
+                    }
+                }
+                STATUS => {
+                    let status: String = serde_json::from_slice(&body)?;
+                    if proxy.send_event(Update::Status(status)).is_err() {
+                        return Ok(());
+                    }
+                }
+                _ => bail!("unexpected window stream frame"),
+            }
+        }
+    };
+    tokio::select! {
+        result = reading => result,
+        result = writing => result,
+    }
+}
+
+impl Viewer {
+    fn viewport(size: PhysicalSize<u32>, scale: f64) -> Viewport {
+        let logical = size.to_logical::<u32>(scale);
+        Viewport {
+            width: logical.width.clamp(64, 8192),
+            height: logical.height.clamp(64, 8192),
+            pixel_width: size.width.clamp(64, 16384),
+            pixel_height: size.height.clamp(64, 16384),
+            native: false,
+        }
+    }
+
+    fn emit(&self, event: Event, event_loop: &ActiveEventLoop) {
+        if !self.controlled || !self.active {
+            return;
+        }
+        let Some(frame) = &self.current else { return };
+        let action = RemoteAction {
+            input: Some(event),
+            epoch: Some(frame.layout.epoch),
+            ..RemoteAction::new("input")
+        };
+        if event.kind == Kind::Move {
+            self.motion.send_replace(Some(action));
+        } else if self.actions.try_send(action).is_err() {
+            event_loop.exit();
+        }
+    }
+
+    fn rect(&self, size: PhysicalSize<u32>) -> Option<(u32, u32, u32, u32)> {
+        let frame = self.current.as_ref()?;
+        let (w, h) = (frame.layout.width, frame.layout.height);
+        let scale =
+            (f64::from(size.width) / f64::from(w)).min(f64::from(size.height) / f64::from(h));
+        let width = (f64::from(w) * scale) as u32;
+        let height = (f64::from(h) * scale) as u32;
+        (width > 0 && height > 0).then_some((
+            (size.width - width) / 2,
+            (size.height - height) / 2,
+            width,
+            height,
+        ))
+    }
+
+    fn pointer(&self) -> Option<(f64, f64)> {
+        let cursor = self.cursor?;
+        let (left, top, width, height) = self.rect(self.window.as_ref()?.inner_size())?;
+        let x = (cursor.x - f64::from(left)) / f64::from(width);
+        let y = (cursor.y - f64::from(top)) / f64::from(height);
+        ((0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y)).then_some((x, y))
+    }
+
+    fn redraw(&mut self) -> Result<()> {
+        let size = self.window.as_ref().expect("viewer window").inner_size();
+        let (Some(width), Some(height)) =
+            (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
+        else {
+            return Ok(());
+        };
+        let rect = self.rect(size);
+        let surface = self.surface.as_mut().expect("viewer surface");
+        surface
+            .resize(width, height)
+            .map_err(|err| anyhow!("{err}"))?;
+        let mut target = surface.buffer_mut().map_err(|err| anyhow!("{err}"))?;
+        target.fill(0x191b1d);
+        if let (Some((left, top, width, height)), Some(frame)) = (rect, &self.current) {
+            let src_width = frame.layout.width as usize;
+            for row in 0..height {
+                let y =
+                    (u64::from(row) * u64::from(frame.layout.height) / u64::from(height)) as usize;
+                let offset = ((row + top) * size.width + left) as usize;
+                for (x, pixel) in target[offset..offset + width as usize]
+                    .iter_mut()
+                    .enumerate()
+                {
+                    *pixel = frame.image[y * src_width + x * src_width / width as usize];
+                }
+            }
+        }
+        target.present().map_err(|err| anyhow!("{err}"))
+    }
+}
+
+impl ApplicationHandler<Update> for Viewer {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let result = (|| {
+            let window = Rc::new(
+                event_loop.create_window(
+                    Window::default_attributes()
+                        .with_title(format!("{} · SuperFlow", self.title))
+                        .with_inner_size(LogicalSize::new(960, 640))
+                        .with_min_inner_size(LogicalSize::new(320, 220)),
+                )?,
+            );
+            self.surface = Some(
+                softbuffer::Surface::new(&self.graphics, window.clone())
+                    .map_err(|err| anyhow!("{err}"))?,
+            );
+            self.viewport.send_replace(Some(Self::viewport(
+                window.inner_size(),
+                window.scale_factor(),
+            )));
+            self.window = Some(window);
+            Ok::<_, anyhow::Error>(())
+        })();
+        if let Err(err) = result {
+            self.error = Some(err.to_string());
+            event_loop.exit();
+        }
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Update) {
+        match event {
+            Update::Frame => {
+                self.current = self.pending.lock().expect("video frame").take();
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+            Update::Status(status) => {
+                self.active = status == "active";
+                if let Some(window) = &self.window {
+                    let suffix = match status.as_str() {
+                        "hidden" => " · Waiting for the shared window",
+                        "focus" => " · Waiting for remote focus",
+                        _ => "",
+                    };
+                    window.set_title(&format!("{} · SuperFlow{suffix}", self.title));
+                }
+            }
+            Update::Error(error) => {
+                self.error = Some(error);
+                event_loop.exit();
+            }
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        let Some(window) = &self.window else { return };
+        if id != window.id() {
+            return;
+        }
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Resized(size) => {
+                if size.width != 0 && size.height != 0 {
+                    self.viewport
+                        .send_replace(Some(Self::viewport(size, window.scale_factor())));
+                    window.request_redraw();
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                if let Err(err) = self.redraw() {
+                    self.error = Some(err.to_string());
+                    event_loop.exit();
+                }
+            }
+            WindowEvent::Focused(false) | WindowEvent::CursorLeft { .. } => {
+                self.cursor = None;
+                self.motion.send_replace(None);
+                if self.actions.try_send(RemoteAction::new("release")).is_err() {
+                    event_loop.exit();
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor = Some(position);
+                if let Some((x, y)) = self.pointer() {
+                    self.emit(Event::new(Kind::Move).at(x, y), event_loop);
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let button = match button {
+                    MouseButton::Left => 1,
+                    MouseButton::Right => 2,
+                    MouseButton::Middle => 3,
+                    MouseButton::Back => 4,
+                    MouseButton::Forward => 5,
+                    _ => return,
+                };
+                if let Some((x, y)) = self.pointer() {
+                    self.emit(
+                        Event {
+                            button,
+                            down: state.is_pressed(),
+                            ..Event::new(Kind::Button).at(x, y)
+                        },
+                        event_loop,
+                    );
+                } else if !state.is_pressed()
+                    && self.actions.try_send(RemoteAction::new("release")).is_err()
+                {
+                    event_loop.exit();
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let (dx, dy) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => (f64::from(x), f64::from(y)),
+                    MouseScrollDelta::PixelDelta(position) => {
+                        (position.x / 24.0, position.y / 24.0)
+                    }
+                };
+                if let Some((x, y)) = self.pointer() {
+                    self.emit(
+                        Event {
+                            dx: dx.clamp(-120.0, 120.0),
+                            dy: dy.clamp(-120.0, 120.0),
+                            ..Event::new(Kind::Scroll).at(x, y)
+                        },
+                        event_loop,
+                    );
+                }
+            }
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } => {
+                if let PhysicalKey::Code(code) = event.physical_key
+                    && let Some(key) = hid(code)
+                {
+                    self.emit(
+                        Event {
+                            key,
+                            down: event.state.is_pressed(),
+                            ..Event::new(Kind::Key)
+                        },
+                        event_loop,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn hid(code: KeyCode) -> Option<u16> {
+    use KeyCode::*;
+    let key = match code {
+        KeyA => 4,
+        KeyB => 5,
+        KeyC => 6,
+        KeyD => 7,
+        KeyE => 8,
+        KeyF => 9,
+        KeyG => 10,
+        KeyH => 11,
+        KeyI => 12,
+        KeyJ => 13,
+        KeyK => 14,
+        KeyL => 15,
+        KeyM => 16,
+        KeyN => 17,
+        KeyO => 18,
+        KeyP => 19,
+        KeyQ => 20,
+        KeyR => 21,
+        KeyS => 22,
+        KeyT => 23,
+        KeyU => 24,
+        KeyV => 25,
+        KeyW => 26,
+        KeyX => 27,
+        KeyY => 28,
+        KeyZ => 29,
+        Digit1 => 30,
+        Digit2 => 31,
+        Digit3 => 32,
+        Digit4 => 33,
+        Digit5 => 34,
+        Digit6 => 35,
+        Digit7 => 36,
+        Digit8 => 37,
+        Digit9 => 38,
+        Digit0 => 39,
+        Enter => 40,
+        Escape => 41,
+        Backspace => 42,
+        Tab => 43,
+        Space => 44,
+        Minus => 45,
+        Equal => 46,
+        BracketLeft => 47,
+        BracketRight => 48,
+        Backslash => 49,
+        Semicolon => 51,
+        Quote => 52,
+        Backquote => 53,
+        Comma => 54,
+        Period => 55,
+        Slash => 56,
+        CapsLock => 57,
+        F1 => 58,
+        F2 => 59,
+        F3 => 60,
+        F4 => 61,
+        F5 => 62,
+        F6 => 63,
+        F7 => 64,
+        F8 => 65,
+        F9 => 66,
+        F10 => 67,
+        F11 => 68,
+        F12 => 69,
+        PrintScreen => 70,
+        ScrollLock => 71,
+        Pause => 72,
+        Insert => 73,
+        Home => 74,
+        PageUp => 75,
+        Delete => 76,
+        End => 77,
+        PageDown => 78,
+        ArrowRight => 79,
+        ArrowLeft => 80,
+        ArrowDown => 81,
+        ArrowUp => 82,
+        NumLock => 83,
+        NumpadDivide => 84,
+        NumpadMultiply => 85,
+        NumpadSubtract => 86,
+        NumpadAdd => 87,
+        NumpadEnter => 88,
+        Numpad1 => 89,
+        Numpad2 => 90,
+        Numpad3 => 91,
+        Numpad4 => 92,
+        Numpad5 => 93,
+        Numpad6 => 94,
+        Numpad7 => 95,
+        Numpad8 => 96,
+        Numpad9 => 97,
+        Numpad0 => 98,
+        NumpadDecimal => 99,
+        IntlBackslash => 100,
+        ContextMenu => 101,
+        ControlLeft => 224,
+        ShiftLeft => 225,
+        AltLeft => 226,
+        SuperLeft => 227,
+        ControlRight => 228,
+        ShiftRight => 229,
+        AltRight => 230,
+        SuperRight => 231,
+        _ => return None,
+    };
+    Some(key)
+}

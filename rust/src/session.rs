@@ -181,7 +181,7 @@ fn client_config(profile: &Profile) -> Result<quinn::ClientConfig> {
     Ok(config)
 }
 
-fn local_hello(profile: &Profile, share: bool) -> Hello {
+fn local_hello(profile: &Profile, share: bool, viewer: bool) -> Hello {
     Hello {
         version: wire::VERSION,
         id: profile.id.clone(),
@@ -190,7 +190,7 @@ fn local_hello(profile: &Profile, share: bool) -> Hello {
         codecs: vec!["opus".into(), "pcm".into()],
         focus_ack: true,
         peer_input: profile.input,
-        window: share,
+        window: share || viewer,
         window_browser: share,
         window_scopes: share,
         screen_pair: Vec::new(),
@@ -222,6 +222,7 @@ struct Session {
     layout: Vec<Screen>,
     input_enabled: bool,
     window: bool,
+    window_browser: bool,
     send: SendStream,
     receive: RecvStream,
     clipboard_send: SendStream,
@@ -280,8 +281,9 @@ async fn authenticate(
     peer_filter: Option<&str>,
     directory: Option<&SharedDirectory>,
     share: bool,
+    viewer: bool,
 ) -> Result<Session> {
-    let mut hello = local_hello(profile, share);
+    let mut hello = local_hello(profile, share, viewer);
     let (send, receive, peer, layout, lease) = match profile.mode {
         Mode::Hub => {
             let (mut send, mut receive) = connection.accept_bi().await?;
@@ -337,6 +339,7 @@ async fn authenticate(
         opus: peer.codecs.iter().any(|codec| codec == "opus"),
         input_enabled: profile.input && peer.peer_input && peer.focus_ack,
         window: peer.window,
+        window_browser: peer.window_browser,
         peer: peer.name,
         layout,
         send,
@@ -385,6 +388,7 @@ async fn serve(
         layout,
         input_enabled,
         window,
+        window_browser: _,
         mut send,
         mut receive,
         mut clipboard_send,
@@ -529,6 +533,7 @@ async fn connect(
     peer_filter: Option<&str>,
     browser: &discovery::Browser,
     share: bool,
+    viewer: bool,
 ) -> Result<(Connection, Session)> {
     let mut unique = HashSet::new();
     let candidates = browser
@@ -555,7 +560,7 @@ async fn connect(
         };
         match time::timeout(
             HANDSHAKE,
-            authenticate(&connection, profile, peer_filter, None, share),
+            authenticate(&connection, profile, peer_filter, None, share, viewer),
         )
         .await
         {
@@ -664,6 +669,7 @@ pub async fn run(
                             peer_filter.as_deref(),
                             Some(&directory),
                             windows.is_some(),
+                            false,
                         )
                         .await
                         {
@@ -721,7 +727,7 @@ pub async fn run(
             loop {
                 let result = tokio::select! {
                     _ = shutdown.wait_for(|stop| *stop) => break,
-                    result = connect(&endpoint, &profile, peer_filter.as_deref(), &browser, windows.is_some()) => result,
+                    result = connect(&endpoint, &profile, peer_filter.as_deref(), &browser, windows.is_some(), false) => result,
                 };
                 match result {
                     Ok((connection, session)) => {
@@ -754,6 +760,46 @@ pub async fn run(
         }
     }
     Ok(())
+}
+
+pub struct ViewingSession {
+    pub connection: Connection,
+    _endpoint: Endpoint,
+    _session: Session,
+}
+
+pub async fn connect_viewer(mut profile: Profile) -> Result<ViewingSession> {
+    ensure!(
+        profile.mode == Mode::Node && !profile.server.is_empty(),
+        "use the paired node's profile"
+    );
+    profile.input = false;
+    let mut endpoint = Endpoint::client("[::]:0".parse::<SocketAddr>()?)?;
+    endpoint.set_default_client_config(client_config(&profile)?);
+    let (_stop, shutdown) = watch::channel(false);
+    let loopback = profile
+        .server
+        .parse::<SocketAddr>()
+        .is_ok_and(|address| address.ip().is_loopback());
+    let (browser, task) = if loopback {
+        (discovery::Browser::default(), None)
+    } else {
+        start_discovery(&profile, None, shutdown)
+    };
+    let result = connect(&endpoint, &profile, None, &browser, false, true).await;
+    if let Some(task) = task {
+        task.abort();
+    }
+    let (connection, session) = result?;
+    ensure!(
+        session.window_browser,
+        "the paired desktop does not offer a window or display list"
+    );
+    Ok(ViewingSession {
+        connection,
+        _endpoint: endpoint,
+        _session: session,
+    })
 }
 
 fn start_discovery(

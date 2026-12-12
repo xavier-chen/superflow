@@ -5,6 +5,7 @@ package interop
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
 	"image"
@@ -13,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -759,6 +761,108 @@ func TestRustLinuxWindowShare(t *testing.T) {
 	awaitShift(true)
 	windowshare.Stop(stream)
 	awaitShift(false)
+
+	// Confirm that the Rust viewer can also decode the Go sender's frames.
+	cert, err := transport.ServerTLS(hub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := quic.ListenAddr(hub.Listen, cert, transport.Settings())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	go serveGoWindowFixture(ctx, listener, hub, uint32(window))
+	if err := node.Pair(code, listener.Addr().String()); err != nil {
+		t.Fatal(err)
+	}
+	profile := filepath.Join(t.TempDir(), "viewer.json")
+	if err := config.Save(profile, node); err != nil {
+		t.Fatal(err)
+	}
+	listedWindows, err := exec.CommandContext(ctx, binary, "window-list", "--config", profile).Output()
+	if err != nil || !strings.Contains(string(listedWindows), title) {
+		t.Fatalf("Rust viewer did not list the Go window: %v", err)
+	}
+	viewer := exec.CommandContext(ctx, binary, "window-view", "--id", strconv.FormatUint(uint64(window), 10), "--config", profile)
+	var viewerLogs bytes.Buffer
+	viewer.Stderr = &viewerLogs
+	if err := viewer.Start(); err != nil {
+		t.Fatal(err)
+	}
+	exited := make(chan error, 1)
+	go func() { exited <- viewer.Wait() }()
+	defer viewer.Process.Kill()
+	tick := time.NewTicker(25 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case err := <-exited:
+			t.Fatalf("Rust viewer closed before painting the shared window: %v %s", err, viewerLogs.String())
+		case <-ctx.Done():
+			t.Fatal("Rust viewer did not paint the Go frame")
+		case <-tick.C:
+			tree, err := xproto.QueryTree(x, setup.Root).Reply()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, child := range tree.Children {
+				if child == window {
+					continue
+				}
+				info, err := xproto.GetProperty(x, false, child, xproto.AtomWmName, xproto.GetPropertyTypeAny, 0, 128).Reply()
+				if err != nil || !bytes.Contains(info.Value, []byte(title)) {
+					continue
+				}
+				pixels, err := xproto.GetImage(x, xproto.ImageFormatZPixmap, xproto.Drawable(child), 480, 320, 1, 1, ^uint32(0)).Reply()
+				if err == nil && len(pixels.Data) >= 4 && pixels.Data[2] > 150 && pixels.Data[1] < 130 && pixels.Data[0] < 110 {
+					return
+				}
+			}
+		}
+	}
+}
+
+func serveGoWindowFixture(ctx context.Context, listener *quic.Listener, hub *config.Config, targetID uint32) {
+	for {
+		connection, err := listener.Accept(ctx)
+		if err != nil {
+			return
+		}
+		peer, err := transport.Accept(ctx, connection, hub.Clone(), true, true)
+		if err != nil {
+			continue
+		}
+		go func() {
+			defer peer.Close()
+			_ = peer.Run(ctx, transport.Handlers{Window: func(ctx context.Context, _ transport.Hello, stream *quic.Stream) {
+				_, kind, err := windowshare.ReadOpening(stream)
+				if err != nil || kind != windowshare.ApplicationWindows {
+					return
+				}
+				targets, err := windowshare.Targets(ctx)
+				if err != nil {
+					return
+				}
+				targets = windowshare.OfferedTargets(targets, kind)
+				if err := windowshare.SendTargets(stream, targets); err != nil {
+					return
+				}
+				request, err := windowshare.ReadTargetRequest(stream)
+				if err != nil || request.ID != targetID {
+					return
+				}
+				for _, target := range targets {
+					if target.ID == targetID {
+						if source, err := windowshare.Open(ctx, target, false); err == nil {
+							_ = windowshare.Serve(ctx, stream, source, windowshare.Offer{Title: target.Title}, nil)
+						}
+						return
+					}
+				}
+			}})
+		}()
+	}
 }
 
 func expectRejected(t *testing.T, ctx context.Context, profile *config.Config) {

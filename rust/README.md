@@ -5,8 +5,8 @@ microphone audio with the v2 Go build. It has native input and audio backends
 for macOS, Linux X11, and Windows. Windows currently has build coverage.
 On Linux X11, the Rust preview can send a window or a display to a paired
 Go viewer over H.264. It supports viewport matching, resizing an application
-window, and controlling the shared source. The Go desktop app provides the
-viewer.
+window, and controlling the shared source. The Rust viewer can open windows
+or displays from a paired Go or Rust hub.
 
 ## Create a workspace
 
@@ -76,6 +76,20 @@ same IDs used in Go profiles. Routes starting with `@self audio-capture` or
 desktop's PulseAudio or PipeWire-Pulse service. Building on Debian-family
 distributions requires `pkg-config` and `libasound2-dev`.
 
+## View a remote window
+
+Use the paired node's profile while the node's background service is stopped.
+
+```sh
+superflow-rust window-list --kind window
+superflow-rust window-view --id 123 --control --resize
+```
+
+Pass `--kind display` to either command for a desktop display. To view without
+control, omit `--control` and `--resize`. The viewer preserves the source
+aspect ratio and requests a stream at the window's pixel size. On Debian-family
+systems, the native X11 viewer uses the `libxkbcommon-x11-0` runtime package.
+
 ## Tests
 
 Run these commands from the repository root.
@@ -112,7 +126,8 @@ PCM and Opus.
 Set `SUPERFLOW_RUST_WINDOW_X11=1` in the isolated Xvfb environment to verify
 that the Go viewer can decode a Rust H.264 capture of a selected window at
 the requested size, control the focused window, and release keys when the
-stream closes.
+stream closes. The test also checks that the native Rust viewer displays a
+frame from a Go sender.
 
 Set `SUPERFLOW_RUST_DISCOVERY=1` in a test environment with an isolated
 multicast-capable network to test discovery with the Go build.

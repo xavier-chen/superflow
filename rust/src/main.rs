@@ -11,7 +11,6 @@ mod session;
 mod settings;
 #[cfg(windows)]
 mod windows;
-#[cfg_attr(not(target_os = "linux"), path = "windowshare/unsupported.rs")]
 mod windowshare;
 mod wire;
 
@@ -75,6 +74,8 @@ fn args() -> Result<Option<Args>> {
                     superflow-rust code [--config PATH]\n\
                     superflow-rust doctor [--config PATH]\n\
                     superflow-rust discover\n\
+                    superflow-rust window-list [--config PATH] [--kind window|display]\n\
+                    superflow-rust window-view --id ID [--config PATH] [--control] [--resize]\n\
                     superflow-rust version\n\
                     superflow-rust audio-devices\n\
                     superflow-rust audio-capture [--device ID] [--loopback]\n\
@@ -159,7 +160,7 @@ async fn wait_for_signal() {
 }
 
 fn run() -> Result<()> {
-    if settings::cli()? || audio_command()? {
+    if settings::cli()? || audio_command()? || windowshare::cli()? {
         return Ok(());
     }
     let Some(args) = args()? else { return Ok(()) };
