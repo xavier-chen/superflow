@@ -29,6 +29,7 @@ import (
 	"superflow.local/superflow/internal/i18n"
 	"superflow.local/superflow/internal/input"
 	"superflow.local/superflow/internal/instance"
+	"superflow.local/superflow/internal/version"
 	"superflow.local/superflow/internal/windowshare"
 )
 
@@ -199,7 +200,10 @@ func (g *gui) sidebar() fyne.CanvasObject {
 		g.nav = append(g.nav, b)
 		nav.Add(b)
 	}
-	footer := container.NewVBox(rule(), space(8), text("SuperFlow  "+strings.Split(core.Release, "-")[0], 11, mutedColor, false), text(tr("Preview"), 10, mutedColor, false))
+	footer := container.NewVBox(rule(), space(8), text("SuperFlow  "+version.Number, 11, mutedColor, false))
+	if version.Release != version.Number {
+		footer.Add(text(tr("Preview"), 10, mutedColor, false))
+	}
 	inside := container.NewBorder(nav, footer, nil, nil, layout.NewSpacer())
 	r := canvas.NewRectangle(sidebarColor)
 	r.SetMinSize(fyne.NewSize(208, 1))

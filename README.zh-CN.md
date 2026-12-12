@@ -11,7 +11,7 @@
 <p align="center">
   <strong><a href="#下载">下载</a></strong>
   &nbsp;·&nbsp; <a href="#快速开始">快速开始</a>
-  &nbsp;·&nbsp; <a href="#屏幕共享预览">屏幕共享</a>
+  &nbsp;·&nbsp; <a href="#屏幕共享">屏幕共享</a>
   &nbsp;·&nbsp; <a href="README.md" lang="en">English</a>
 </p>
 
@@ -21,7 +21,7 @@
 
 ## 下载
 
-目前可以下载安装的是 **SuperFlow 0.7.0-alpha**。 [发行说明与校验值](https://github.com/xavier-chen/superflow/releases/tag/v0.7.0-alpha)
+**SuperFlow 1.0.0** 可[从源码构建](#从源码构建)。下方已发布的安装包为 **0.7.0-alpha**。 [发行说明与校验值](https://github.com/xavier-chen/superflow/releases/tag/v0.7.0-alpha)
 
 | 系统 | 下载 |
 | --- | --- |
@@ -29,7 +29,7 @@
 | Windows 10+ | [x64](https://github.com/xavier-chen/superflow/releases/download/v0.7.0-alpha/SuperFlow-0.7.0-alpha-windows-x64.zip) |
 | Linux | [x64](https://github.com/xavier-chen/superflow/releases/download/v0.7.0-alpha/SuperFlow-0.7.0-alpha-linux-x64.tar.gz) · [ARM64](https://github.com/xavier-chen/superflow/releases/download/v0.7.0-alpha/SuperFlow-0.7.0-alpha-linux-arm64.tar.gz) |
 
-截图来自 `main` 分支上的 **0.8.0-alpha** 预览版。交互式屏幕共享和双向跨屏可通过[源码构建](#从源码构建)体验。
+截图展示的是 **0.8.0-alpha** 的工作空间。
 
 ## 快速开始
 
@@ -47,11 +47,11 @@
 
 在 **声音与麦克风** 中，从来源电脑共享系统声音，再在收听端播放。界面默认跟随系统，可在 **设置 → 界面语言** 切换简体中文或英文。
 
-## 屏幕共享预览
+## 屏幕共享
 
-在 **0.8.0-alpha** 中，打开 **设备 → 远端窗口**，可以查看已配对电脑上的单个应用窗口。选择 **远端桌面** 可以查看整个显示器。查看器支持匹配本地窗口分辨率、按原始像素显示，以及按需操作键盘和鼠标。
+在 **1.0.0** 中，打开 **设备 → 远端窗口**，可以查看已配对电脑上的单个应用窗口。选择 **远端桌面** 可以查看整个显示器。查看器支持匹配本地窗口分辨率、按原始像素显示，以及按需操作键盘和鼠标。
 
-macOS 14+ 和 Linux X11 可以分享窗口与显示器。Windows 可以接收已发起的共享。画面通过现有加密连接以 H.264 传输。预览版还支持直接配对的两台电脑分别用各自的键鼠发起跨屏切换。 [屏幕共享设置](docs/GO.md#远程窗口与桌面)
+macOS 14+ 和 Linux X11 可以分享窗口与显示器。Windows 可以接收已发起的共享。画面通过现有加密连接以 H.264 传输。直接配对的两台电脑都可以用自己的键鼠发起跨屏切换。 [屏幕共享设置](docs/GO.md#远程窗口与桌面)
 
 ## 从源码构建
 
@@ -62,6 +62,8 @@ go run ./cmd/superflow-build --desktop
 ```
 
 生成的桌面安装包位于 `dist/`。可用 `go test ./...` 运行 Go 测试，或用 `go run ./cmd/superflow-build --all` 构建无界面的核心程序。
+
+[Rust 键鼠预览版](rust/README.md)可以沿用现有配对和屏幕布局，与 Go 版互通。
 
 <details>
 <summary>系统要求</summary>

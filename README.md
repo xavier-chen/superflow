@@ -11,7 +11,7 @@
 <p align="center">
   <strong><a href="#download">Download</a></strong>
   &nbsp;·&nbsp; <a href="#quick-start">Quick start</a>
-  &nbsp;·&nbsp; <a href="#screen-sharing-preview">Screen sharing</a>
+  &nbsp;·&nbsp; <a href="#screen-sharing">Screen sharing</a>
   &nbsp;·&nbsp; <a href="README.zh-CN.md" lang="zh-CN">简体中文</a>
 </p>
 
@@ -21,7 +21,7 @@
 
 ## Download
 
-**SuperFlow 0.7.0-alpha** is available for the platforms below. [Release notes and checksums](https://github.com/xavier-chen/superflow/releases/tag/v0.7.0-alpha)
+**SuperFlow 1.0.0** is available to [build from source](#build-from-source). The published installers below are for **0.7.0-alpha**. [Release notes and checksums](https://github.com/xavier-chen/superflow/releases/tag/v0.7.0-alpha)
 
 | Platform | Download |
 | --- | --- |
@@ -29,7 +29,7 @@
 | Windows 10+ | [x64](https://github.com/xavier-chen/superflow/releases/download/v0.7.0-alpha/SuperFlow-0.7.0-alpha-windows-x64.zip) |
 | Linux | [x64](https://github.com/xavier-chen/superflow/releases/download/v0.7.0-alpha/SuperFlow-0.7.0-alpha-linux-x64.tar.gz) · [ARM64](https://github.com/xavier-chen/superflow/releases/download/v0.7.0-alpha/SuperFlow-0.7.0-alpha-linux-arm64.tar.gz) |
 
-The screenshot shows the **0.8.0-alpha** preview on `main`. [Build from source](#build-from-source) to try interactive screen sharing and bidirectional edge switching.
+The screenshot shows the workspace in **0.8.0-alpha**.
 
 ## Quick start
 
@@ -47,11 +47,11 @@ The screenshot shows the **0.8.0-alpha** preview on `main`. [Build from source](
 
 Use **Audio & microphone** to share system sound on the source computer and play it on the destination. The app follows your system language, with a manual switch under **Settings → Language**.
 
-## Screen sharing preview
+## Screen sharing
 
-On **0.8.0-alpha**, choose **Devices → Remote windows** to open an application window from a paired computer. Choose **Remote desktop** to view an entire display. The viewer can match its resolution to the local window, show the original pixels, and send keyboard and mouse input when enabled.
+In **1.0.0**, choose **Devices → Remote windows** to open an application window from a paired computer. Choose **Remote desktop** to view an entire display. The viewer can match its resolution to the local window, show the original pixels, and send keyboard and mouse input when enabled.
 
-macOS 14+ and Linux X11 can share windows and displays. Windows can view an incoming share. Video travels over the existing encrypted connection using H.264. The preview also lets either computer in a directly paired set start an edge crossing with its own keyboard and mouse.
+macOS 14+ and Linux X11 can share windows and displays. Windows can view an incoming share. Video travels over the existing encrypted connection using H.264. Either computer in a directly paired set can start an edge crossing with its own keyboard and mouse.
 
 ## Build from source
 
@@ -62,6 +62,8 @@ go run ./cmd/superflow-build --desktop
 ```
 
 The desktop package is written to `dist/`. Run `go test ./...` for the Go test suite. For a headless build, use `go run ./cmd/superflow-build --all`.
+
+The [Rust input preview](rust/README.md) can connect to the Go app using the same pairing and screen layout.
 
 <details>
 <summary>Platform requirements</summary>
