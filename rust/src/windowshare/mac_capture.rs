@@ -1,6 +1,8 @@
+pub use super::mac_control::Bounds;
+use super::mac_control::{self, Control};
 use super::{SourceInfo, TargetKind, Viewport, encoder::VideoEncoder};
 use crate::wire::Event;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use block2::RcBlock;
 use objc2::{
     AnyThread,
@@ -30,7 +32,7 @@ pub fn permitted() -> bool {
 }
 
 pub fn can_control() -> bool {
-    false
+    mac_control::permitted()
 }
 
 pub struct Desktop;
@@ -98,7 +100,8 @@ impl Desktop {
     }
 
     pub fn open(self, target: SourceInfo, permit: OwnedSemaphorePermit) -> Result<Source> {
-        let (filter, bounds) = shareable(move |content| {
+        let control = Control::new(target.id, target.pid, target.whole);
+        let (filter, scale) = shareable(move |content| {
             // Construct an independent-window filter so occluding apps are not
             // composited into a selected window's image.
             let filter = unsafe {
@@ -133,21 +136,14 @@ impl Desktop {
                     )
                 }
             };
-            let (rect, scale) =
-                unsafe { (filter.contentRect(), f64::from(filter.pointPixelScale())) };
-            let bounds = Bounds(
-                (rect.size.width * scale).round() as u16,
-                (rect.size.height * scale).round() as u16,
-            );
-            ensure!(
-                bounds.0 > 0 && bounds.1 > 0,
-                "invalid macOS capture dimensions"
-            );
-            Ok((CaptureFilter(filter), bounds))
+            let scale = unsafe { f64::from(filter.pointPixelScale()) };
+            Ok((CaptureFilter(filter), scale))
         })?;
         Ok(Source {
             filter,
-            bounds,
+            scale,
+            last_bounds: None,
+            control,
             encoder: None,
             _permit: permit,
         })
@@ -189,9 +185,6 @@ struct CaptureFilter(Retained<SCContentFilter>);
 // exclusively, and only passes a shared reference to ScreenCaptureKit.
 unsafe impl Send for CaptureFilter {}
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Bounds(u16, u16);
-
 pub struct VideoFrame {
     pub size: (u32, u32),
     pub picture: Vec<u8>,
@@ -201,14 +194,30 @@ pub struct VideoFrame {
 
 pub struct Source {
     filter: CaptureFilter,
-    bounds: Bounds,
+    scale: f64,
+    last_bounds: Option<Bounds>,
+    control: Control,
     encoder: Option<VideoEncoder>,
     _permit: OwnedSemaphorePermit,
 }
 
 impl Source {
-    pub fn frame(&mut self, viewport: Viewport, _controlled: bool) -> Result<Option<VideoFrame>> {
-        let size = viewport.fit(self.bounds.0, self.bounds.1);
+    pub fn frame(&mut self, viewport: Viewport, controlled: bool) -> Result<Option<VideoFrame>> {
+        let Some(bounds) = self.control.bounds(self.scale)? else {
+            self.release();
+            self.encoder = None;
+            return Ok(None);
+        };
+        if self.last_bounds != Some(bounds) {
+            self.release();
+        }
+        self.last_bounds = Some(bounds);
+        let focused = !controlled || self.control.focused(bounds);
+        if !focused {
+            self.release();
+        }
+        let (width, height) = bounds.pixels();
+        let size = viewport.fit(width, height);
         let (data, stride) = self.screenshot(size)?;
         if self
             .encoder
@@ -232,8 +241,8 @@ impl Source {
         Ok(Some(VideoFrame {
             size,
             picture,
-            bounds: self.bounds,
-            focused: true,
+            bounds,
+            focused,
         }))
     }
 
@@ -268,18 +277,35 @@ impl Source {
     }
 
     pub fn activate(&self) -> Result<()> {
-        bail!("window input is unavailable on macOS")
+        if let Some(bounds) = self.control.bounds(self.scale)? {
+            self.control.activate(bounds);
+        }
+        Ok(())
     }
 
-    pub fn resize(&mut self, _width: u32, _height: u32) -> Result<()> {
-        bail!("window resizing is unavailable on macOS")
+    pub fn resize(&mut self, width: u32, height: u32) -> Result<()> {
+        self.release();
+        if let Some(bounds) = self.control.bounds(self.scale)? {
+            self.control.resize(bounds, width, height);
+        }
+        Ok(())
     }
 
-    pub fn inject(&mut self, _event: Event, _bounds: Bounds) -> Result<()> {
-        bail!("window input is unavailable on macOS")
+    pub fn inject(&mut self, event: Event, bounds: Bounds) -> Result<()> {
+        self.control.inject(event, bounds)
     }
 
-    pub fn release(&mut self) {}
+    pub fn release(&mut self) {
+        if let Some(bounds) = self.last_bounds {
+            self.control.release(bounds);
+        }
+    }
+}
+
+impl Drop for Source {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 fn bgra(image: &CGImage, size: (u32, u32)) -> Result<(Vec<u8>, usize)> {

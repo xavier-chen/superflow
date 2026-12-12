@@ -19,6 +19,8 @@ pub use viewer::cli;
 mod encoder;
 #[cfg(target_os = "macos")]
 mod mac_capture;
+#[cfg(target_os = "macos")]
+mod mac_control;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod sender;
 #[cfg(target_os = "linux")]

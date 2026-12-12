@@ -23,9 +23,18 @@ struct Size {
     height: f64,
 }
 #[repr(C)]
-struct Rect {
+pub(crate) struct Rect {
     origin: Point,
     size: Size,
+}
+
+impl Rect {
+    pub(crate) fn new(x: f64, y: f64, width: f64, height: f64) -> Self {
+        Self {
+            origin: Point { x, y },
+            size: Size { width, height },
+        }
+    }
 }
 
 const HID_TAP: u32 = 0;
@@ -294,15 +303,22 @@ impl Drop for Tap {
     }
 }
 
-struct Desktop {
+pub(crate) struct Injector {
     keys: [bool; 256],
     buttons: [bool; 5],
-    cursor: Cursor,
     diagnostics: bool,
 }
 
-impl Desktop {
-    fn inject(&mut self, e: Event, bounds: &Rect) -> Result<()> {
+impl Injector {
+    pub(crate) fn new(diagnostics: bool) -> Self {
+        Self {
+            keys: [false; 256],
+            buttons: [false; 5],
+            diagnostics,
+        }
+    }
+
+    pub(crate) fn inject(&mut self, e: Event, bounds: &Rect) -> Result<()> {
         let event = match e.kind {
             Kind::Key => {
                 let Some(code) = keymap::to_mac(e.key) else {
@@ -382,7 +398,7 @@ impl Desktop {
         Ok(())
     }
 
-    fn release_all(&mut self, bounds: &Rect) {
+    pub(crate) fn release_all(&mut self, bounds: &Rect) {
         let mut released = 0;
         for (code, held) in self.keys.into_iter().enumerate() {
             if held && let Some(key) = keymap::from_mac(code as u16) {
@@ -502,12 +518,8 @@ pub fn run(
         lost: false,
     });
     let tap = Tap::open(&mut state)?;
-    let mut native = Desktop {
-        keys: [false; 256],
-        buttons: [false; 5],
-        cursor: Cursor::default(),
-        diagnostics,
-    };
+    let mut native = Injector::new(diagnostics);
+    let mut cursor = Cursor::default();
     let _ = ready.send(());
     let mut bounds_sample = Instant::now();
     let result = (|| {
@@ -520,7 +532,7 @@ pub fn run(
             let entering = actions
                 .iter()
                 .any(|action| matches!(action, NativeAction::Enter(_)));
-            native.cursor.update(remote, entering);
+            cursor.update(remote, entering);
             for action in actions {
                 match action {
                     NativeAction::Enter(move_event) => {
@@ -544,6 +556,6 @@ pub fn run(
     })();
     drop(tap);
     native.release_all(&state.bounds);
-    native.cursor.update(false, false);
+    cursor.update(false, false);
     result
 }
