@@ -22,6 +22,7 @@ pub struct Picker {
     peer: String,
     sending: bool,
     control: bool,
+    resize: bool,
     display: bool,
     pending: Option<Receiver<Result<Vec<Item>>>>,
     items: Vec<Item>,
@@ -34,6 +35,7 @@ impl Picker {
             peer,
             sending,
             control: !sending,
+            resize: !sending,
             display: false,
             pending: None,
             items: Vec::new(),
@@ -160,6 +162,19 @@ impl Picker {
                     &mut self.control,
                     if zh { "允许操作" } else { "Allow control" },
                 );
+                if !self.display {
+                    ui.add_enabled(
+                        self.control,
+                        egui::Checkbox::new(
+                            &mut self.resize,
+                            if zh {
+                                "让源窗口匹配查看尺寸"
+                            } else {
+                                "Match the source window to the viewer size"
+                            },
+                        ),
+                    );
+                }
                 ui.add_space(10.0);
                 if let Some(status) = &self.status {
                     ui.label(status);
@@ -207,7 +222,7 @@ impl Picker {
                 command.arg("--id").arg(id.to_string());
                 if self.control {
                     command.arg("--control");
-                    if !self.display {
+                    if !self.display && self.resize {
                         command.arg("--resize");
                     }
                 }

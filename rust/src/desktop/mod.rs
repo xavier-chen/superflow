@@ -1436,6 +1436,26 @@ fn audio_route(
             } else {
                 "playback"
             };
+            if index == 3 {
+                let mut virtual_outputs = devices
+                    .iter()
+                    .filter(|device| device.kind == "playback" && virtual_device(device));
+                if let Some(device) = virtual_outputs.next()
+                    && virtual_outputs.next().is_none()
+                    && ui
+                        .selectable_label(
+                            false,
+                            if zh {
+                                "自动选择虚拟麦克风"
+                            } else {
+                                "Use the virtual microphone automatically"
+                            },
+                        )
+                        .clicked()
+                {
+                    *route = create(Some(&device.id), false);
+                }
+            }
             for device in devices.iter().filter(|device| {
                 device.kind == kind
                     || (cfg!(target_os = "macos") && index == 0 && virtual_device(device))
