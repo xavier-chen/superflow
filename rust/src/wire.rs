@@ -6,7 +6,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub const VERSION: u8 = 2;
 pub const ALPN: &[u8] = b"superflow/2";
 pub const CLIPBOARD_STREAM: u8 = 2;
-const MAX_FRAME: usize = 1 << 20;
+pub const MAX_FRAME: usize = 1 << 20;
 const MOTION: u8 = 1;
 
 #[derive(Serialize, Deserialize)]
@@ -39,12 +39,24 @@ impl Hello {
                     .all(|c| matches!(c.as_str(), "pcm" | "opus")),
             "invalid SuperFlow v2 hello"
         );
-        // Both peers must acknowledge handoffs before either hides its pointer.
-        ensure!(
-            self.focus_ack && self.peer_input,
-            "peer needs a Go build with bidirectional input enabled"
-        );
         Ok(())
+    }
+}
+
+pub const MAX_CLIPBOARD_TEXT: usize = MAX_FRAME - 128;
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClipboardText {
+    pub text: String,
+}
+
+impl ClipboardText {
+    pub fn checked(text: String) -> Option<Self> {
+        if text.len() > MAX_CLIPBOARD_TEXT {
+            return None;
+        }
+        let value = Self { text };
+        (serde_json::to_vec(&value).ok()?.len() <= MAX_FRAME).then_some(value)
     }
 }
 

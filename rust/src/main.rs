@@ -1,3 +1,4 @@
+mod clipboard;
 mod config;
 mod input;
 #[cfg(target_os = "linux")]
@@ -5,6 +6,8 @@ mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 mod session;
+#[cfg(windows)]
+mod windows;
 mod wire;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -51,7 +54,7 @@ fn args() -> Result<Option<Args>> {
             Some("--help" | "-h") => {
                 println!(
                     "superflow-rust --config PATH [--peer NAME] [--diagnostics]\n\
-                    Input-only preview for an existing Go v2 profile.\n\
+                    Input and clipboard preview for an existing Go v2 profile.\n\
                     --probe runs a headless, loopback-only interoperability test."
                 );
                 return Ok(None);
@@ -117,6 +120,13 @@ fn run() -> Result<()> {
         .enable_all()
         .build()?;
     let (stop, shutdown) = watch::channel(false);
+    let input_enabled = profile.input;
+    let (clipboard, clipboard_thread) = if profile.clipboard && !args.probe {
+        let (bridge, thread) = clipboard::Bridge::start(shutdown.clone())?;
+        (Some(bridge), Some(thread))
+    } else {
+        (None, None)
+    };
     let (ready, started) = oneshot::channel();
     let worker = runtime.spawn({
         let input = input.clone();
@@ -126,7 +136,7 @@ fn run() -> Result<()> {
             if started.await.is_err() {
                 return Ok(());
             }
-            let result = session::run(profile, input, shutdown, args.peer).await;
+            let result = session::run(profile, input, clipboard, shutdown, args.peer).await;
             stop.send_replace(true);
             result
         }
@@ -138,7 +148,7 @@ fn run() -> Result<()> {
             stop.send_replace(true);
         }
     });
-    let native_result = if args.probe {
+    let native_result = if args.probe || !input_enabled {
         let _ = ready.send(());
         runtime.block_on(async {
             let mut shutdown = shutdown;
@@ -178,6 +188,9 @@ fn run() -> Result<()> {
     signals.abort();
     let network_result =
         runtime.block_on(async { tokio::time::timeout(Duration::from_secs(6), worker).await?? });
+    if let Some(thread) = clipboard_thread {
+        let _ = thread.join();
+    }
     native_result?;
     network_result
 }
@@ -202,14 +215,24 @@ fn run_native(
     linux::run(input, stop, diagnostics, ready)
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(windows)]
+fn run_native(
+    input: input::Shared,
+    stop: watch::Receiver<bool>,
+    diagnostics: bool,
+    ready: oneshot::Sender<()>,
+) -> Result<()> {
+    windows::run(input, stop, diagnostics, ready)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn run_native(
     _: input::Shared,
     _: watch::Receiver<bool>,
     _: bool,
     _: oneshot::Sender<()>,
 ) -> Result<()> {
-    bail!("this Rust preview supports macOS and Linux X11 input")
+    bail!("this Rust preview supports macOS, Linux X11, and Windows input")
 }
 
 fn main() -> std::process::ExitCode {

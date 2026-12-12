@@ -150,6 +150,191 @@ func TestRustGoInputInterop(t *testing.T) {
 	}
 }
 
+func TestRustHubKeepsFocusAcrossPeerDisconnect(t *testing.T) {
+	binary := os.Getenv("SUPERFLOW_RUST_BINARY")
+	if binary == "" {
+		t.Skip("set SUPERFLOW_RUST_BINARY to the built Rust preview")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	hub, err := config.New("hub", "Desk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub.Listen = "127.0.0.1:0"
+	hub.AutoLayout = true
+	hub.Screens = []config.Screen{{Name: "Desk", X: -3, Y: 2}, {Name: "Laptop", X: -2, Y: 2}}
+	code, err := hub.Code()
+	if err != nil {
+		t.Fatal(err)
+	}
+	logs := startRust(t, ctx, binary, hub, "", false)
+	address := expectLog(t, ctx, logs, "Rust input hub listening on ")
+
+	node := func(name string) *config.Config {
+		t.Helper()
+		cfg, err := config.New("node", name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = cfg.Pair(code, address); err != nil {
+			t.Fatal(err)
+		}
+		return cfg
+	}
+	connect := func(cfg *config.Config) (*transport.Session, <-chan wire.Event) {
+		t.Helper()
+		peer, err := transport.Dial(ctx, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		events := make(chan wire.Event, 8)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = peer.Run(ctx, transport.Handlers{Input: func(e wire.Event) {
+				select {
+				case events <- e:
+				case <-ctx.Done():
+				}
+			}})
+		}()
+		t.Cleanup(func() { peer.Close(); <-done })
+		expectLog(t, ctx, logs, "peer connected: "+cfg.Name)
+		return peer, events
+	}
+	focus := func(peer *transport.Session, events <-chan wire.Event, epoch uint64, want string) {
+		t.Helper()
+		if !peer.SendInput(wire.Event{Type: "focus", Epoch: epoch, X: .998, Y: .4}) {
+			t.Fatal("could not send focus")
+		}
+		select {
+		case e := <-events:
+			if e.Type != want || e.Epoch != epoch {
+				t.Fatalf("focus reply = %+v, want %s for epoch %d", e, want, epoch)
+			}
+		case <-ctx.Done():
+			t.Fatal("Rust did not reply to focus")
+		}
+	}
+	shift := func(peer *transport.Session, sequence uint64, down bool) {
+		t.Helper()
+		if !peer.SendInput(wire.Event{Type: "key", Epoch: 1, Sequence: sequence, Key: 229, Down: down}) {
+			t.Fatal("could not send Shift")
+		}
+	}
+
+	laptop := node("Laptop")
+	first, firstEvents := connect(laptop)
+	remote, remoteEvents := connect(node("Workstation"))
+	if pair := remote.Peer.ScreenPair; len(pair) != 2 || pair[1] != (config.Screen{Name: "Workstation", X: -1, Y: 2}) {
+		t.Fatalf("unexpected automatic layout: %+v", pair)
+	}
+	expectRejected(t, ctx, laptop)
+	focus(first, firstEvents, 1, "focus_ack")
+	focus(remote, remoteEvents, 1, "focus_denied")
+	shift(first, 1, true)
+	expectLog(t, ctx, logs, "probe right Shift down")
+	remote.Close()
+	expectLog(t, ctx, logs, "peer disconnected: Workstation")
+	shift(first, 2, false)
+	expectLog(t, ctx, logs, "probe right Shift up")
+	shift(first, 3, true)
+	expectLog(t, ctx, logs, "probe right Shift down")
+	first.Close()
+	expectLog(t, ctx, logs, "probe released 1 held keys")
+
+	rejoined, rejoinedEvents := connect(laptop)
+	focus(rejoined, rejoinedEvents, 1, "focus_ack")
+}
+
+func TestRustClipboardInterop(t *testing.T) {
+	binary := os.Getenv("SUPERFLOW_RUST_BINARY")
+	if binary == "" || os.Getenv("SUPERFLOW_RUST_CLIPBOARD_X11") != "1" {
+		t.Skip("set SUPERFLOW_RUST_BINARY and run the clipboard test in isolated Xvfb")
+	}
+	if runtime.GOOS != "linux" || os.Getenv("DISPLAY") == "" {
+		t.Fatal("the native clipboard fixture requires an isolated Linux X11 display")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	writeClipboard := func(text string) {
+		cmd := exec.CommandContext(ctx, "xclip", "-selection", "clipboard", "-in")
+		cmd.Stdin = strings.NewReader(text)
+		if err := cmd.Run(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeClipboard("clipboard already on this computer")
+	hub, err := config.New("hub", "Clipboard Rust")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub.Listen, hub.Input, hub.Clipboard = "127.0.0.1:0", false, true
+	code, err := hub.Code()
+	if err != nil {
+		t.Fatal(err)
+	}
+	logs := startRust(t, ctx, binary, hub, "Clipboard Go", true)
+	address := expectLog(t, ctx, logs, "Rust input hub listening on ")
+	node, err := config.New("node", "Clipboard Go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := node.Pair(code, address); err != nil {
+		t.Fatal(err)
+	}
+	node.Input = false
+	session, err := transport.Dial(ctx, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	received := make(chan string, 4)
+	go func() {
+		_ = session.Run(ctx, transport.Handlers{Clipboard: func(text string) {
+			select {
+			case received <- text:
+			case <-ctx.Done():
+			}
+		}})
+	}()
+	expectLog(t, ctx, logs, "peer connected: ")
+	quiet := func() {
+		t.Helper()
+		select {
+		case text := <-received:
+			t.Fatalf("unexpected clipboard transmission: %q", text)
+		case <-time.After(550 * time.Millisecond):
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	quiet()
+	const local = "Rust → Go\n简体中文"
+	writeClipboard(local)
+	select {
+	case text := <-received:
+		if text != local {
+			t.Fatalf("clipboard transmitted %q, want %q", text, local)
+		}
+	case <-ctx.Done():
+		t.Fatal("did not receive the Rust clipboard")
+	}
+	const remote = "Go → Rust\n跨平台"
+	session.SendClipboard(remote)
+	for {
+		if text, err := exec.CommandContext(ctx, "xclip", "-selection", "clipboard", "-out").Output(); err == nil && string(text) == remote {
+			break
+		}
+		if ctx.Err() != nil {
+			t.Fatal("Go clipboard did not reach X11")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	quiet()
+}
+
 func expectRejected(t *testing.T, ctx context.Context, profile *config.Config) {
 	t.Helper()
 	peer, err := transport.Dial(ctx, profile)
@@ -182,7 +367,10 @@ func startRust(t *testing.T, ctx context.Context, binary string, cfg *config.Con
 	if err := config.Save(path, cfg); err != nil {
 		t.Fatal(err)
 	}
-	args := []string{"--config", path, "--diagnostics", "--peer", peer}
+	args := []string{"--config", path, "--diagnostics"}
+	if peer != "" {
+		args = append(args, "--peer", peer)
+	}
 	if !nativeX11 {
 		args = append(args, "--probe")
 	}

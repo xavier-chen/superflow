@@ -38,6 +38,10 @@ pub struct Profile {
     #[serde(default, rename = "private_key_pem")]
     pub private_key: String,
     pub input: bool,
+    #[serde(default)]
+    pub clipboard: bool,
+    #[serde(default)]
+    pub auto_layout: bool,
     pub screens: Vec<Screen>,
 }
 
@@ -65,10 +69,6 @@ impl Profile {
             "invalid pairing secret"
         );
         self.fingerprint()?;
-        ensure!(
-            self.input,
-            "enable keyboard and mouse sharing in the Go app first"
-        );
         ensure!(
             self.server_alternates.len() <= 15,
             "too many alternate addresses"
