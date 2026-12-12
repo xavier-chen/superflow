@@ -2,7 +2,8 @@
 use crate::wire::{Event, Kind};
 use anyhow::{Context, Result, ensure};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use quinn::{RecvStream, SendStream};
+use quinn::RecvStream;
+use quinn::{Connection, SendStream};
 use serde::{Deserialize, Serialize};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use serde::{Deserializer, de};
@@ -32,8 +33,8 @@ mod unsupported;
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub use unsupported::Service;
 
-const STREAM: u8 = 3;
-const OFFER: u8 = 1;
+pub(crate) const STREAM: u8 = 3;
+pub(crate) const OFFER: u8 = 1;
 const COMMAND: u8 = 2;
 const LAYOUT: u8 = 3;
 const VIDEO: u8 = 4;
@@ -55,7 +56,7 @@ enum TargetKind {
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
-struct SourceInfo {
+pub(crate) struct SourceInfo {
     #[serde(rename = "ID")]
     id: u32,
     title: String,
@@ -65,9 +66,9 @@ struct SourceInfo {
     pid: Option<u32>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
-struct Request {
+pub(crate) struct Request {
     #[serde(rename = "ID")]
     id: u32,
     #[serde(default)]
@@ -77,7 +78,13 @@ struct Request {
 }
 
 #[derive(Deserialize, Serialize)]
-struct Offer {
+pub(crate) struct Push {
+    pub kind: String,
+    pub request: Request,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Offer {
     title: String,
     #[serde(default)]
     desktop: bool,
@@ -85,6 +92,27 @@ struct Offer {
     control: bool,
     #[serde(default)]
     resize: bool,
+}
+
+impl Offer {
+    fn validate(self) -> Result<Self> {
+        ensure!(
+            !self.title.trim().is_empty()
+                && self.title.len() <= 512
+                && (!self.resize || (self.control && !self.desktop)),
+            "invalid screen sharing offer"
+        );
+        Ok(self)
+    }
+}
+
+pub(crate) async fn read_offer(stream: &mut (impl AsyncRead + Unpin)) -> Result<Offer> {
+    let (kind, body) = read_part(stream, Duration::from_secs(45)).await?;
+    if kind == STATUS {
+        return Err(viewer::remote_status(&body));
+    }
+    ensure!(kind == OFFER, "expected a screen sharing offer");
+    serde_json::from_slice::<Offer>(&body)?.validate()
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -233,7 +261,7 @@ async fn write_part(stream: &mut (impl AsyncWrite + Unpin), kind: u8, body: &[u8
     Ok(())
 }
 
-async fn send_json<T: Serialize>(
+pub(crate) async fn send_json<T: Serialize>(
     stream: &mut (impl AsyncWrite + Unpin),
     kind: u8,
     value: &T,
@@ -241,9 +269,48 @@ async fn send_json<T: Serialize>(
     write_part(stream, kind, &serde_json::to_vec(value)?).await
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn send_status(stream: &mut SendStream, status: &str) -> Result<()> {
     send_json(stream, STATUS, &status).await?;
     stream.finish()?;
     Ok(())
+}
+
+pub(crate) async fn accept(
+    connection: &Connection,
+    capture: Option<&Service>,
+    registry: Option<&crate::relay::Registry>,
+) -> Result<()> {
+    let mut streams = tokio::task::JoinSet::new();
+    loop {
+        let (mut send, mut receive) = tokio::select! {
+            _ = streams.join_next(), if !streams.is_empty() => continue,
+            stream = connection.accept_bi() => stream?,
+        };
+        if streams.len() >= 4 {
+            continue;
+        }
+        let capture = capture.cloned();
+        let registry = registry.cloned();
+        streams.spawn(async move {
+            let result: Result<()> = async {
+                ensure!(
+                    time::timeout(Duration::from_secs(4), receive.read_u8()).await?? == STREAM,
+                    "unknown feature stream"
+                );
+                let (part, body) = read_part(&mut receive, Duration::from_secs(4)).await?;
+                match (part, capture, registry) {
+                    (BROWSE, Some(capture), _) => capture.browse(send, receive, body).await,
+                    (OFFER, _, Some(registry)) => {
+                        let offer = serde_json::from_slice::<Offer>(&body)?.validate()?;
+                        registry.incoming(send, receive, offer).await
+                    }
+                    _ => send_status(&mut send, "unavailable").await,
+                }
+            }
+            .await;
+            if let Err(error) = result {
+                eprintln!("window share ended: {error}");
+            }
+        });
+    }
 }

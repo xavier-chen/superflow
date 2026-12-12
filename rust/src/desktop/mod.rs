@@ -174,6 +174,7 @@ struct Desktop {
     layout: Option<Vec<Screen>>,
     advanced: Option<advanced::Advanced>,
     media_picker: Option<media::Picker>,
+    media_share: Option<media::Share>,
     audio_devices: Option<Vec<AudioDevice>>,
     audio_draft: Option<crate::config::Audio>,
     gain: Option<GainEditor>,
@@ -218,6 +219,7 @@ impl Desktop {
             layout: None,
             advanced: None,
             media_picker: None,
+            media_share: None,
             audio_devices: None,
             audio_draft: None,
             gain: None,
@@ -239,6 +241,7 @@ impl Desktop {
     }
 
     fn toggle(&mut self, context: &UiContext) {
+        self.media_share = None;
         if self.engine.take().is_some() {
             return;
         }
@@ -252,6 +255,14 @@ impl Desktop {
                 self.status = None;
             }
             Err(error) => self.status = Some((true, error.to_string())),
+        }
+    }
+
+    fn stop_screen(&mut self) {
+        self.media_share = None;
+        if let Some(engine) = &mut self.engine {
+            let result = engine.stop_screen();
+            self.set_status(result);
         }
     }
 
@@ -478,9 +489,22 @@ impl Desktop {
                         self.layout = self.profile.as_ref().map(|profile| profile.screens.clone());
                     }
                     if let Some(peer) = self.engine.as_ref().and_then(|engine| engine.peers.first())
-                        && ui.button(self.text("Remote windows", "远端窗口")).clicked()
                     {
-                        self.media_picker = Some(media::Picker::new(peer.clone()));
+                        if ui.button(self.text("Remote windows", "远端窗口")).clicked() {
+                            self.media_picker = Some(media::Picker::new(peer.clone(), false));
+                        }
+                        if self.media_share.is_some() {
+                            if ui
+                                .button(self.text("Stop screen share", "停止画面共享"))
+                                .clicked()
+                            {
+                                self.media_share = None;
+                            }
+                        } else if cfg!(any(target_os = "linux", target_os = "macos"))
+                            && ui.button(self.text("Share screen", "共享画面")).clicked()
+                        {
+                            self.media_picker = Some(media::Picker::new(peer.clone(), true));
+                        }
                     }
                 });
             });
@@ -957,6 +981,13 @@ impl eframe::App for Desktop {
                     context.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 Action::Toggle => self.toggle(context),
+                Action::Local => {
+                    if let (Some(engine), Some(profile)) = (&mut self.engine, &self.profile) {
+                        let result = engine.focus(&profile.name);
+                        self.set_status(result);
+                    }
+                }
+                Action::StopScreen => self.stop_screen(),
                 Action::Quit => {
                     self.quitting = true;
                     context.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -998,7 +1029,18 @@ impl eframe::App for Desktop {
                         .into()
                     });
                     self.engine = None;
+                    self.media_share = None;
                     self.status = Some((true, error));
+                }
+            }
+        }
+        if let Some(share) = &mut self.media_share {
+            match share.finished() {
+                Ok(false) => {}
+                Ok(true) => self.media_share = None,
+                Err(error) => {
+                    self.media_share = None;
+                    self.set_status(Err(error));
                 }
             }
         }
@@ -1039,7 +1081,7 @@ impl eframe::App for Desktop {
             }
         }
         if let (Some(mut picker), Some(engine)) = (self.media_picker.take(), &self.engine)
-            && picker.show(ui.ctx(), engine, self.chinese)
+            && picker.show(ui.ctx(), engine, self.chinese, &mut self.media_share)
         {
             self.media_picker = Some(picker);
         }

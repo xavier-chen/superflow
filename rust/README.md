@@ -29,6 +29,10 @@ tray menu to reopen it or quit. The desktop build also supports the existing
 headless commands for testing and background nodes.
 Open **Remote windows** from the workspace to browse a connected device's
 windows or displays while keyboard, mouse, clipboard, and audio stay active.
+Use **Share screen** on macOS or Linux X11 to send a window or display to a
+connected device. The receiver opens the viewer when the offer arrives.
+Use **Stop screen share** from the tray to end capture and release any keys
+held in the shared window.
 
 Use `superflow-rust install` to register the preview for the current user.
 On macOS, run it from a packaged `SuperFlow Rust Preview.app`. Use

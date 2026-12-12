@@ -1,8 +1,14 @@
-use super::{engine::Engine, primary};
+use super::{
+    engine::{Engine, start_viewer},
+    primary,
+};
 use anyhow::{Context, Result, ensure};
 use eframe::egui;
 use serde::Deserialize;
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::{
+    process::{Child, Stdio},
+    sync::mpsc::{self, Receiver, TryRecvError},
+};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -14,6 +20,8 @@ struct Item {
 
 pub struct Picker {
     peer: String,
+    sending: bool,
+    control: bool,
     display: bool,
     pending: Option<Receiver<Result<Vec<Item>>>>,
     items: Vec<Item>,
@@ -21,9 +29,11 @@ pub struct Picker {
 }
 
 impl Picker {
-    pub fn new(peer: String) -> Self {
+    pub fn new(peer: String, sending: bool) -> Self {
         Self {
             peer,
+            sending,
+            control: !sending,
             display: false,
             pending: None,
             items: Vec::new(),
@@ -32,7 +42,13 @@ impl Picker {
     }
 
     fn refresh(&mut self, engine: &Engine, context: &egui::Context) -> Result<()> {
-        let mut command = engine.window_command(&self.peer, "window-list", self.kind())?;
+        let mut command = if self.sending {
+            let mut command = Engine::window_process("window-list-local")?;
+            command.arg("--kind").arg(self.kind());
+            command
+        } else {
+            engine.window_command(&self.peer, "window-list", self.kind())?
+        };
         let context = context.clone();
         let (send, pending) = mpsc::sync_channel(1);
         std::thread::Builder::new()
@@ -60,7 +76,13 @@ impl Picker {
         if self.display { "display" } else { "window" }
     }
 
-    pub fn show(&mut self, context: &egui::Context, engine: &Engine, zh: bool) -> bool {
+    pub fn show(
+        &mut self,
+        context: &egui::Context,
+        engine: &Engine,
+        zh: bool,
+        active: &mut Option<Share>,
+    ) -> bool {
         if let Some(pending) = &self.pending {
             match pending.try_recv() {
                 Ok(Ok(items)) => {
@@ -98,7 +120,13 @@ impl Picker {
         let mut open = true;
         let mut refresh = self.pending.is_none() && self.items.is_empty() && self.status.is_none();
         let mut launch = None;
-        egui::Window::new(if zh { "远端窗口" } else { "Remote windows" })
+        let title = match (self.sending, zh) {
+            (true, true) => "共享本机画面",
+            (true, false) => "Share this screen",
+            (false, true) => "远端窗口",
+            (false, false) => "Remote windows",
+        };
+        egui::Window::new(title)
             .collapsible(false)
             .open(&mut open)
             .show(context, |ui| {
@@ -111,7 +139,7 @@ impl Picker {
                                 ui.selectable_value(&mut self.peer, peer.clone(), peer);
                             }
                         });
-                    refresh |= self.peer != previous;
+                    refresh |= !self.sending && self.peer != previous;
                     refresh |= ui
                         .selectable_value(
                             &mut self.display,
@@ -128,6 +156,10 @@ impl Picker {
                         .changed();
                     refresh |= ui.button(if zh { "刷新" } else { "Refresh" }).clicked();
                 });
+                ui.checkbox(
+                    &mut self.control,
+                    if zh { "允许操作" } else { "Allow control" },
+                );
                 ui.add_space(10.0);
                 if let Some(status) = &self.status {
                     ui.label(status);
@@ -145,7 +177,13 @@ impl Picker {
                                     &target.title
                                 };
                                 ui.label(name);
-                                if primary(ui, if zh { "打开" } else { "Open" }).clicked() {
+                                let label = match (self.sending, zh) {
+                                    (true, true) => "共享",
+                                    (true, false) => "Share",
+                                    (false, true) => "打开",
+                                    (false, false) => "Open",
+                                };
+                                if primary(ui, label).clicked() {
                                     launch = Some(target.id);
                                 }
                             });
@@ -160,17 +198,26 @@ impl Picker {
         }
         if let Some(id) = launch {
             let result = (|| {
-                let mut command = engine.window_command(&self.peer, "window-view", self.kind())?;
-                command.arg("--id").arg(id.to_string()).arg("--control");
-                if !self.display {
-                    command.arg("--resize");
+                let action = if self.sending {
+                    "window-share"
+                } else {
+                    "window-view"
+                };
+                let mut command = engine.window_command(&self.peer, action, self.kind())?;
+                command.arg("--id").arg(id.to_string());
+                if self.control {
+                    command.arg("--control");
+                    if !self.display {
+                        command.arg("--resize");
+                    }
                 }
-                let mut viewer = command.spawn()?;
-                std::thread::Builder::new()
-                    .name("superflow-viewer".into())
-                    .spawn(move || {
-                        let _ = viewer.wait();
-                    })?;
+                if self.sending {
+                    ensure!(active.is_none(), "stop the current share first");
+                    let child = command.stderr(Stdio::piped()).spawn()?;
+                    *active = Some(Share(Some(child)));
+                } else {
+                    start_viewer(&mut command)?;
+                }
                 Ok::<_, anyhow::Error>(())
             })();
             match result {
@@ -179,5 +226,34 @@ impl Picker {
             }
         }
         open
+    }
+}
+
+pub struct Share(Option<Child>);
+
+impl Share {
+    pub fn finished(&mut self) -> Result<bool> {
+        let Some(child) = &mut self.0 else {
+            return Ok(true);
+        };
+        if child.try_wait()?.is_none() {
+            return Ok(false);
+        }
+        let output = self.0.take().expect("finished share").wait_with_output()?;
+        ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        Ok(true)
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }

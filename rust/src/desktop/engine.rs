@@ -17,6 +17,7 @@ pub struct Engine {
     pub last_error: Option<String>,
     viewer: Option<relay::Access>,
     viewer_access: Receiver<relay::Access>,
+    offers: Receiver<u64>,
     stats_updates: Receiver<relay::PeerStats>,
     pub stats: HashMap<String, Counters>,
 }
@@ -59,6 +60,7 @@ impl Engine {
         let (send, incoming) = mpsc::sync_channel(128);
         let (access, viewer_access) = mpsc::sync_channel(1);
         let (stats, stats_updates) = mpsc::sync_channel(128);
+        let (offer, offers) = mpsc::sync_channel(4);
         let viewer_context = context.clone();
         std::thread::Builder::new()
             .name("superflow-viewer-access".into())
@@ -76,6 +78,12 @@ impl Engine {
                         && let Ok(report) = serde_json::from_str(json)
                     {
                         let _ = stats.try_send(report);
+                        viewer_context.request_repaint();
+                    } else if let Some(id) = line
+                        .strip_prefix("window ")
+                        .and_then(|id| id.parse::<u64>().ok())
+                    {
+                        let _ = offer.try_send(id);
                         viewer_context.request_repaint();
                     }
                 }
@@ -99,6 +107,7 @@ impl Engine {
             last_error: None,
             viewer: None,
             viewer_access,
+            offers,
             stats_updates,
             stats: HashMap::new(),
         })
@@ -107,6 +116,23 @@ impl Engine {
     pub fn update(&mut self) -> Result<bool> {
         if let Ok(access) = self.viewer_access.try_recv() {
             self.viewer = Some(access);
+        }
+        for id in self.offers.try_iter() {
+            let result = (|| {
+                let viewer = self
+                    .viewer
+                    .as_ref()
+                    .context("incoming viewer is starting")?;
+                let mut child = Self::window_process("window-accept")?;
+                child.env(
+                    relay::REQUEST_ENV,
+                    serde_json::to_string(&viewer.accept(id))?,
+                );
+                start_viewer(&mut child)
+            })();
+            if let Err(error) = result {
+                self.last_error = Some(error.to_string());
+            }
         }
         for report in self.stats_updates.try_iter() {
             let sampled = Instant::now();
@@ -154,6 +180,10 @@ impl Engine {
         self.send(&serde_json::json!({ "device": device, "gain": gain, "save": save }))
     }
 
+    pub fn stop_screen(&mut self) -> Result<()> {
+        self.send(&serde_json::json!({ "stop_screen": true }))
+    }
+
     fn send(&mut self, message: &impl serde::Serialize) -> Result<()> {
         let input = self
             .process
@@ -170,16 +200,17 @@ impl Engine {
             .viewer
             .as_ref()
             .context("the local window viewer is starting")?;
+        let mut child = Self::window_process(command)?;
+        child.arg("--kind").arg(kind).env(
+            relay::REQUEST_ENV,
+            serde_json::to_string(&access.request(peer.to_owned()))?,
+        );
+        Ok(child)
+    }
+
+    pub fn window_process(command: &str) -> Result<Command> {
         let mut child = Command::new(std::env::current_exe()?);
-        child
-            .arg(command)
-            .arg("--kind")
-            .arg(kind)
-            .env(
-                relay::REQUEST_ENV,
-                serde_json::to_string(&access.request(peer.to_owned()))?,
-            )
-            .stdin(Stdio::null());
+        child.arg(command).stdin(Stdio::null());
         #[cfg(target_os = "windows")]
         {
             use std::os::windows::process::CommandExt as _;
@@ -187,6 +218,16 @@ impl Engine {
         }
         Ok(child)
     }
+}
+
+pub fn start_viewer(command: &mut Command) -> Result<()> {
+    let mut child = command.spawn()?;
+    std::thread::Builder::new()
+        .name("superflow-viewer".into())
+        .spawn(move || {
+            let _ = child.wait();
+        })?;
+    Ok(())
 }
 
 impl Drop for Engine {

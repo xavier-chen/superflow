@@ -1,13 +1,13 @@
 use super::{
-    BROWSE, COMMAND, LAYOUT, Layout, MAX_PIXELS, MAX_SIDE, OFFER, Offer, Request, STATUS, STREAM,
-    SourceInfo, TARGET, TARGETS, VIDEO, Viewport,
+    BROWSE, COMMAND, LAYOUT, Layout, MAX_PIXELS, MAX_SIDE, Offer, Push, Request, STATUS, STREAM,
+    Service, SourceInfo, TARGET, TARGETS, VIDEO, Viewport,
     decoder::{Pixels, VideoDecoder},
-    read_part, send_json,
+    read_offer, read_part, send_json,
 };
 use crate::{
     config::Profile,
     relay, session, settings,
-    wire::{Event, Kind},
+    wire::{self, Event, Kind},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Serialize;
@@ -39,11 +39,14 @@ type ViewerReceive = Box<dyn AsyncRead + Send + Unpin>;
 pub fn cli() -> Result<bool> {
     let mut args = env::args_os().skip(1);
     let command = args.next();
-    let show = match command.as_deref().and_then(std::ffi::OsStr::to_str) {
-        Some("window-list") => false,
-        Some("window-view") => true,
+    let command = match command.as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some(
+            name @ ("window-list" | "window-view" | "window-list-local" | "window-share"
+            | "window-accept"),
+        ) => name,
         _ => return Ok(false),
     };
+    let select = matches!(command, "window-view" | "window-share");
     let mut path = None;
     let mut kind = String::from("window");
     let mut id = None;
@@ -55,9 +58,9 @@ pub fn cli() -> Result<bool> {
                 path = Some(PathBuf::from(args.next().context("missing profile path")?))
             }
             Some("--kind") => kind = option(&mut args, "source type")?,
-            Some("--id") if show => id = Some(option(&mut args, "window ID")?.parse::<u32>()?),
-            Some("--control") if show => control = true,
-            Some("--resize") if show => resize = true,
+            Some("--id") if select => id = Some(option(&mut args, "window ID")?.parse::<u32>()?),
+            Some("--control") if select => control = true,
+            Some("--resize") if select => resize = true,
             _ => bail!("unknown window viewer option"),
         }
     }
@@ -66,6 +69,10 @@ pub fn cli() -> Result<bool> {
         "source type must be window, display, or all"
     );
     ensure!(!resize || control, "resizing requires --control");
+    if command == "window-list-local" {
+        println!("{}", serde_json::to_string(&Service::list(&kind)?)?);
+        return Ok(true);
+    }
     let local = env::var(relay::REQUEST_ENV)
         .ok()
         .map(|json| serde_json::from_str::<relay::LocalRequest>(&json))
@@ -73,9 +80,39 @@ pub fn cli() -> Result<bool> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
+    if command == "window-share" {
+        let local = local.context("open SuperFlow to share a local window")?;
+        let request = Request {
+            id: id.context("select a local source")?,
+            control,
+            resize,
+        };
+        return runtime.block_on(async move {
+            let mut stream = local.open(Some(Push { kind, request })).await?;
+            let result: Option<String> = wire::read(&mut stream).await?;
+            if let Some(error) = result {
+                bail!("{error}");
+            }
+            Ok(true)
+        });
+    }
+    if command == "window-accept" {
+        let local = local.context("open SuperFlow to view the incoming share")?;
+        let (offer, send, receive) = runtime.block_on(async {
+            let (mut receive, send) = local.open(None).await?.into_split();
+            let offer = read_offer(&mut receive).await?;
+            Ok::<_, anyhow::Error>((
+                offer,
+                Box::new(send) as ViewerSend,
+                Box::new(receive) as ViewerReceive,
+            ))
+        })?;
+        play(runtime, offer, send, receive)?;
+        return Ok(true);
+    }
     let (connection, mut send, mut receive) = runtime.block_on(async {
         if let Some(local) = local {
-            let (receive, send) = local.open().await?.into_split();
+            let (receive, send) = local.open(None).await?.into_split();
             return Ok::<_, anyhow::Error>((
                 None,
                 Box::new(send) as ViewerSend,
@@ -89,7 +126,7 @@ pub fn cli() -> Result<bool> {
         Ok((Some(connection), Box::new(send), Box::new(receive)))
     })?;
     let targets = runtime.block_on(browse(&kind, &mut send, &mut receive))?;
-    if show {
+    if command == "window-view" {
         let id = id.context("select an ID from window-list")?;
         ensure!(
             targets.iter().any(|target| target.id == id),
@@ -106,20 +143,7 @@ pub fn cli() -> Result<bool> {
                 },
             )
             .await?;
-            let (kind, data) = read_part(&mut receive, Duration::from_secs(45)).await?;
-            if kind == STATUS {
-                return Err(remote_status(&data));
-            }
-            ensure!(
-                kind == OFFER,
-                "the paired desktop declined the selected source"
-            );
-            let offer: Offer = serde_json::from_slice(&data)?;
-            ensure!(
-                !offer.title.is_empty() && offer.title.len() <= 512,
-                "invalid shared window title"
-            );
-            Ok::<_, anyhow::Error>(offer)
+            read_offer(&mut receive).await
         })?;
         let _connection = connection;
         play(runtime, offer, send, receive)?;
@@ -170,7 +194,7 @@ async fn browse(
     Ok(targets)
 }
 
-fn remote_status(body: &[u8]) -> anyhow::Error {
+pub(super) fn remote_status(body: &[u8]) -> anyhow::Error {
     let status = serde_json::from_slice::<String>(body).unwrap_or_default();
     let message = match status.as_str() {
         "permission" => "Allow SuperFlow in Screen & System Audio Recording on the remote Mac.",

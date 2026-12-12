@@ -9,8 +9,11 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"image"
+	"io"
 	"math"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -381,8 +384,8 @@ func TestRustHubKeepsFocusAcrossPeerDisconnect(t *testing.T) {
 }
 
 func TestRustListsWindowsOnExistingPeerConnection(t *testing.T) {
-	binary := os.Getenv("SUPERFLOW_RUST_BINARY")
-	if binary == "" {
+	rustBinary := os.Getenv("SUPERFLOW_RUST_BINARY")
+	if rustBinary == "" {
 		t.Skip("set SUPERFLOW_RUST_BINARY to the built Rust preview")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -393,48 +396,12 @@ func TestRustListsWindowsOnExistingPeerConnection(t *testing.T) {
 	}
 	hub.Listen = "127.0.0.1:0"
 	hub.Screens = append(hub.Screens, config.Screen{Name: "Window Go", X: 1})
-	path := filepath.Join(t.TempDir(), "v2.json")
-	if err := config.Save(path, hub); err != nil {
-		t.Fatal(err)
-	}
-	process := exec.CommandContext(ctx, binary, "--config", path, "--probe", "--parent-watch")
-	lifetime, err := process.StdinPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	access, err := process.StdoutPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	stderr, err := process.StderrPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := process.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = lifetime.Close(); _ = process.Wait() }()
-	logs := make(chan string, 12)
-	go func() {
-		defer close(logs)
-		scanner := bufio.NewScanner(stderr)
-		for scanner.Scan() {
-			select {
-			case logs <- scanner.Text():
-			case <-ctx.Done():
-				return
-			}
-		}
-	}()
+	viewerOutput, descriptor, _, logs := startRustRelay(t, ctx, rustBinary, hub, "--probe")
 	address := expectLog(t, ctx, logs, "Rust input hub listening on ")
-	line, err := bufio.NewReader(access).ReadString('\n')
-	if err != nil || !strings.HasPrefix(line, "viewer ") {
-		t.Fatal("Rust did not start the local viewer relay")
-	}
 	local, err := json.Marshal(struct {
 		Access json.RawMessage `json:"access"`
 		Peer   string          `json:"peer"`
-	}{json.RawMessage(strings.TrimSpace(strings.TrimPrefix(line, "viewer "))), "Window Go"})
+	}{descriptor, "Window Go"})
 	if err != nil {
 		t.Fatal("Rust returned an invalid viewer descriptor")
 	}
@@ -471,7 +438,7 @@ func TestRustListsWindowsOnExistingPeerConnection(t *testing.T) {
 			},
 		})
 	}()
-	viewer := exec.CommandContext(ctx, binary, "window-list")
+	viewer := exec.CommandContext(ctx, rustBinary, "window-list")
 	viewer.Env = append(os.Environ(), "SUPERFLOW_LOCAL_WINDOW="+string(local))
 	out, err := viewer.CombinedOutput()
 	if err != nil || !bytes.Contains(out, []byte("Connected editor")) {
@@ -487,6 +454,51 @@ func TestRustListsWindowsOnExistingPeerConnection(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("the live Go session lost keyboard focus capability")
+	}
+
+	// The paired Go sender can also initiate a share without browsing first.
+	incoming, err := peer.OpenWindow(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windowshare.Stop(incoming)
+	offer := []byte(`{"title":"Incoming Go document","desktop":false,"control":true,"resize":true}`)
+	var header [5]byte
+	header[0] = 1
+	binary.BigEndian.PutUint32(header[1:], uint32(len(offer)))
+	if _, err := incoming.Write(append(header[:], offer...)); err != nil {
+		t.Fatal(err)
+	}
+	offerID := uint64(0)
+	for offerID == 0 {
+		line, err := viewerOutput.ReadString('\n')
+		if err != nil {
+			t.Fatal("paired offer did not reach the local viewer")
+		}
+		if id, ok := strings.CutPrefix(strings.TrimSpace(line), "window "); ok {
+			offerID, _ = strconv.ParseUint(id, 10, 64)
+		}
+	}
+	var relay struct {
+		Address string
+		Token   string
+	}
+	if err := json.Unmarshal(descriptor, &relay); err != nil {
+		t.Fatal("invalid viewer relay descriptor")
+	}
+	viewerConn, err := (&net.Dialer{}).DialContext(ctx, "tcp", relay.Address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer viewerConn.Close()
+	deadline, _ := ctx.Deadline()
+	_ = viewerConn.SetDeadline(deadline)
+	if err := wire.Write(viewerConn, map[string]any{"token": relay.Token, "offer": offerID}); err != nil {
+		t.Fatal("could not accept the local viewing request")
+	}
+	reply := make([]byte, 1+len(header)+len(offer))
+	if _, err := io.ReadFull(viewerConn, reply); err != nil || reply[0] != 1 || !bytes.Equal(reply[1:6], header[:]) || !bytes.Equal(reply[6:], offer) {
+		t.Fatalf("local viewer did not receive the Go offer: %v", err)
 	}
 }
 
@@ -764,7 +776,7 @@ func TestRustLinuxWindowShare(t *testing.T) {
 		t.Fatal(err)
 	}
 	hub.Listen = "127.0.0.1:0"
-	logs := startRust(t, ctx, binary, hub, "", true)
+	_, descriptor, parent, logs := startRustRelay(t, ctx, binary, hub)
 	address := expectLog(t, ctx, logs, "Rust input hub listening on ")
 	code, err := hub.Code()
 	if err != nil {
@@ -873,6 +885,65 @@ func TestRustLinuxWindowShare(t *testing.T) {
 	windowshare.Stop(stream)
 	awaitShift(false)
 
+	// An explicitly shared window reaches the Go viewer on the same connection.
+	pushed, stopped := make(chan *image.RGBA, 1), make(chan error, 1)
+	go func() {
+		_ = peer.Run(ctx, transport.Handlers{Window: func(peerContext context.Context, _ transport.Hello, incoming *quic.Stream) {
+			defer windowshare.Stop(incoming)
+			offer, err := windowshare.ReadOffer(incoming)
+			if err != nil || offer.Title != title || offer.Control {
+				stopped <- fmt.Errorf("invalid pushed window offer: %+v %v", offer, err)
+				return
+			}
+			if err := windowshare.SendCommand(incoming, windowshare.Command{Kind: "view", Viewport: windowshare.Viewport{
+				Width: 160, Height: 120, PixelWidth: 160, PixelHeight: 120,
+			}}); err != nil {
+				stopped <- err
+				return
+			}
+			stopped <- windowshare.Receive(peerContext, incoming, windowshare.Callbacks{
+				Frame: func(_ windowshare.Layout, frame *image.RGBA) {
+					select {
+					case pushed <- frame:
+					default:
+					}
+				},
+			})
+		}})
+	}()
+	local, err := json.Marshal(map[string]any{"access": descriptor, "peer": node.Name})
+	if err != nil {
+		t.Fatal("invalid local sharing descriptor")
+	}
+	push := exec.CommandContext(ctx, binary, "window-share", "--id", strconv.FormatUint(uint64(window), 10))
+	push.Env = append(os.Environ(), "SUPERFLOW_LOCAL_WINDOW="+string(local))
+	pushExited := make(chan error, 1)
+	go func() { pushExited <- push.Run() }()
+	select {
+	case frame := <-pushed:
+		pixel := frame.RGBAAt(80, 60)
+		if pixel.R < 150 || pixel.G > 130 || pixel.B > 110 {
+			t.Fatalf("the pushed frame does not contain the selected window: %v", pixel)
+		}
+	case err := <-stopped:
+		t.Fatalf("the Go viewer stopped before receiving the pushed window: %v", err)
+	case err := <-pushExited:
+		t.Fatalf("Rust stopped the explicit window share before the first frame: %v", err)
+	case <-ctx.Done():
+		t.Fatal("no pushed frame arrived on the connected Go peer")
+	}
+	if _, err := io.WriteString(parent, "{\"stop_screen\":true}\n"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-pushExited:
+		if err != nil {
+			t.Fatalf("stopping the active share failed: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("stopping the active share did not release the sender")
+	}
+
 	// Confirm that the Rust viewer can also decode the Go sender's frames.
 	cert, err := transport.ServerTLS(hub)
 	if err != nil {
@@ -932,6 +1003,49 @@ func TestRustLinuxWindowShare(t *testing.T) {
 			}
 		}
 	}
+}
+
+func startRustRelay(t *testing.T, ctx context.Context, binary string, hub *config.Config, args ...string) (*bufio.Reader, json.RawMessage, io.WriteCloser, <-chan string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "v2.json")
+	if err := config.Save(path, hub); err != nil {
+		t.Fatal(err)
+	}
+	process := exec.CommandContext(ctx, binary, append([]string{"--config", path, "--parent-watch"}, args...)...)
+	lifetime, err := process.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	access, err := process.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stderr, err := process.StderrPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := process.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = lifetime.Close(); _ = process.Wait() })
+	logs := make(chan string, 32)
+	go func() {
+		defer close(logs)
+		scanner := bufio.NewScanner(stderr)
+		for scanner.Scan() {
+			select {
+			case logs <- scanner.Text():
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	reader := bufio.NewReader(access)
+	line, err := reader.ReadString('\n')
+	if err != nil || !strings.HasPrefix(line, "viewer ") {
+		t.Fatal("Rust did not start the local viewer relay")
+	}
+	return reader, json.RawMessage(strings.TrimSpace(strings.TrimPrefix(line, "viewer "))), lifetime, logs
 }
 
 func serveGoWindowFixture(ctx context.Context, listener *quic.Listener, hub *config.Config, targetID uint32) {

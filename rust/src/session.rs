@@ -410,8 +410,8 @@ async fn serve(
     let _viewer = services
         .relay
         .as_ref()
-        .filter(|_| window_browser)
-        .map(|registry| registry.register(&peer, &connection));
+        .filter(|_| window || window_browser)
+        .map(|registry| registry.register(&peer, &connection, window_browser, window));
     let (reliable, mut reliable_rx) = mpsc::channel::<Event>(128);
     let (motion, mut motion_rx) = watch::channel::<Option<Event>>(None);
     let (stop, mut stop_rx) = watch::channel(false);
@@ -446,8 +446,8 @@ async fn serve(
                 relay::report(&peer, &connection);
             }
         }, if services.relay.is_some() => result,
-        result = async { windows.expect("window sharing enabled").accept(&connection).await },
-            if window && windows.is_some() => result,
+        result = windowshare::accept(&connection, windows, services.relay.as_ref()),
+            if window && (windows.is_some() || services.relay.is_some()) => result,
         result = async {
             loop {
                 let event = wire::read::<Event>(&mut receive).await?.validate()?;
@@ -617,6 +617,7 @@ pub struct RunOptions {
     pub discover: bool,
     pub desktop: bool,
     pub window_input: bool,
+    pub screen_cancellation: watch::Receiver<u64>,
 }
 
 pub async fn run(
@@ -629,8 +630,10 @@ pub async fn run(
     options: RunOptions,
 ) -> Result<()> {
     let discover = options.discover;
+    let windows =
+        windowshare::Service::new(discover, options.window_input, options.screen_cancellation);
     let registry = if options.desktop {
-        match relay::Registry::start(shutdown.clone()).await {
+        match relay::Registry::start(windows.clone(), shutdown.clone()).await {
             Ok((registry, access, _worker)) => {
                 use std::io::Write as _;
                 writeln!(
@@ -652,7 +655,7 @@ pub async fn run(
         input,
         clipboard,
         audio,
-        windows: windowshare::Service::new(discover, options.window_input),
+        windows,
         relay: registry,
     };
     match profile.mode {

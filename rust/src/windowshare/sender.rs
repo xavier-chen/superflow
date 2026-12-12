@@ -7,50 +7,31 @@ use anyhow::bail;
 use quinn::Connection;
 use std::sync::Arc;
 use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore},
-    task::JoinSet,
+    sync::{OwnedSemaphorePermit, Semaphore, watch},
+    task::spawn_blocking,
 };
 #[derive(Clone)]
 pub struct Service {
     capture: Arc<Semaphore>,
     input: bool,
+    stop: watch::Receiver<u64>,
 }
 
 impl Service {
-    pub fn new(enabled: bool, input: bool) -> Option<Self> {
+    pub fn new(enabled: bool, input: bool, stop: watch::Receiver<u64>) -> Option<Self> {
         (enabled && platform::available()).then(|| Self {
             capture: Arc::new(Semaphore::new(1)),
             input: input && platform::can_control(),
+            stop,
         })
     }
 
-    pub async fn accept(&self, connection: &Connection) -> Result<()> {
-        let mut streams = JoinSet::new();
-        loop {
-            let (send, receive) = tokio::select! {
-                _ = streams.join_next(), if !streams.is_empty() => continue,
-                stream = connection.accept_bi() => stream?,
-            };
-            if streams.len() < 4 {
-                let service = self.clone();
-                streams.spawn(async move {
-                    if let Err(error) = service.handle(send, receive).await {
-                        eprintln!("window share ended: {error}");
-                    }
-                });
-            }
-        }
-    }
-
-    async fn handle(&self, mut send: SendStream, mut receive: RecvStream) -> Result<()> {
-        ensure!(
-            time::timeout(Duration::from_secs(4), receive.read_u8()).await?? == STREAM,
-            "unknown feature stream"
-        );
-        let (part, body) = read_part(&mut receive, Duration::from_secs(4)).await?;
-        if part != BROWSE {
-            return send_status(&mut send, "unavailable").await;
-        }
+    pub(crate) async fn browse(
+        &self,
+        mut send: SendStream,
+        mut receive: RecvStream,
+        body: Vec<u8>,
+    ) -> Result<()> {
         if !platform::permitted() {
             return send_status(&mut send, "permission").await;
         }
@@ -63,19 +44,6 @@ impl Service {
         let Ok(permit) = self.capture.clone().try_acquire_owned() else {
             return send_status(&mut send, "busy").await;
         };
-        self.share_source(kind, send, receive, permit).await
-    }
-
-    async fn share_source(
-        &self,
-        kind: TargetKind,
-        mut send: SendStream,
-        mut receive: RecvStream,
-        permit: OwnedSemaphorePermit,
-    ) -> Result<()> {
-        use std::sync::Mutex;
-        use tokio::{sync::watch, task::spawn_blocking};
-
         let (source, targets) = match spawn_blocking(move || platform::Desktop::list(kind)).await? {
             Ok(desktop) => desktop,
             Err(_) => return send_status(&mut send, "unavailable").await,
@@ -88,15 +56,62 @@ impl Service {
         let (part, body) = read_part(&mut receive, Duration::from_secs(75)).await?;
         ensure!(part == TARGET, "expected selected screen sharing target");
         let request: Request = serde_json::from_slice(&body)?;
+        let opened = self.open(source, targets, request, permit).await;
+        match opened {
+            Ok((source, offer)) => self.stream(source, offer, send, receive).await,
+            Err(error) => send_status(&mut send, error).await,
+        }
+    }
+
+    pub(crate) fn list(kind: &str) -> Result<Vec<SourceInfo>> {
         ensure!(
-            request.id != 0 && (!request.resize || request.control),
-            "invalid screen sharing selection"
+            platform::available(),
+            "screen capture is unavailable in this session"
         );
+        ensure!(
+            platform::permitted(),
+            "allow SuperFlow in Screen & System Audio Recording"
+        );
+        Ok(platform::Desktop::list(target_kind(kind)?)?.1)
+    }
+
+    pub(crate) async fn push(&self, connection: &Connection, push: Push) -> Result<()> {
+        ensure!(
+            platform::permitted(),
+            "allow SuperFlow in Screen & System Audio Recording"
+        );
+        let permit = self
+            .capture
+            .clone()
+            .try_acquire_owned()
+            .context("this device is already sharing")?;
+        let kind = target_kind(&push.kind)?;
+        let (desktop, targets) = spawn_blocking(move || platform::Desktop::list(kind)).await??;
+        let (source, offer) = self
+            .open(desktop, targets, push.request, permit)
+            .await
+            .map_err(|reason| anyhow::anyhow!("could not share the selected source ({reason})"))?;
+        let (mut send, receive) =
+            time::timeout(Duration::from_secs(4), connection.open_bi()).await??;
+        send.write_u8(STREAM).await?;
+        self.stream(source, offer, send, receive).await
+    }
+
+    async fn open(
+        &self,
+        desktop: platform::Desktop,
+        targets: Vec<SourceInfo>,
+        request: Request,
+        permit: OwnedSemaphorePermit,
+    ) -> Result<(platform::Source, Offer), &'static str> {
+        if request.id == 0 || (request.resize && !request.control) {
+            return Err("declined");
+        }
         let Some(target) = targets.into_iter().find(|target| target.id == request.id) else {
-            return send_status(&mut send, "closed").await;
+            return Err("closed");
         };
         if request.resize && target.whole {
-            return send_status(&mut send, "declined").await;
+            return Err("declined");
         }
         let offer = Offer {
             title: if target.whole {
@@ -108,10 +123,36 @@ impl Service {
             control: self.input && request.control,
             resize: self.input && request.resize,
         };
-        let source = match spawn_blocking(move || source.open(target, permit)).await? {
-            Ok(source) => source,
-            Err(_) => return send_status(&mut send, "closed").await,
-        };
+        let source = spawn_blocking(move || desktop.open(target, permit))
+            .await
+            .map_err(|_| "closed")?
+            .map_err(|_| "closed")?;
+        Ok((source, offer))
+    }
+
+    async fn stream(
+        &self,
+        source: platform::Source,
+        offer: Offer,
+        send: SendStream,
+        receive: RecvStream,
+    ) -> Result<()> {
+        let mut stop = self.stop.clone();
+        stop.borrow_and_update();
+        tokio::select! {
+            result = Self::serve(source, offer, send, receive) => result,
+            _ = stop.changed() => Ok(()),
+        }
+    }
+
+    async fn serve(
+        source: platform::Source,
+        offer: Offer,
+        mut send: SendStream,
+        mut receive: RecvStream,
+    ) -> Result<()> {
+        use std::sync::Mutex;
+
         send_json(&mut send, OFFER, &offer).await?;
         let first = read_command(&mut receive, Duration::from_secs(50)).await?;
         let Some(initial) = first.viewport.filter(|_| first.kind == "view") else {
@@ -229,5 +270,13 @@ impl Service {
             result = input => result,
             result = frames => result,
         }
+    }
+}
+
+fn target_kind(kind: &str) -> Result<TargetKind> {
+    match kind {
+        "window" => Ok(TargetKind::Window),
+        "display" => Ok(TargetKind::Display),
+        _ => bail!("invalid screen sharing source type"),
     }
 }

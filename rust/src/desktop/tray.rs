@@ -5,6 +5,8 @@ use std::sync::Arc;
 pub enum Action {
     Open,
     Toggle,
+    Local,
+    StopScreen,
     Quit,
     #[cfg(target_os = "linux")]
     Available(bool),
@@ -109,9 +111,11 @@ impl ksni::Tray for Item {
         true
     }
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
-        const ACTIONS: [(Action, &str, &str); 3] = [
+        const ACTIONS: [(Action, &str, &str); 5] = [
             (Action::Open, "Open SuperFlow", "打开 SuperFlow"),
             (Action::Toggle, "Start or pause sharing", "开始或暂停共享"),
+            (Action::Local, "Return to this device", "返回本机"),
+            (Action::StopScreen, "Stop screen share", "停止画面共享"),
             (Action::Quit, "Quit", "退出"),
         ];
         ACTIONS
@@ -162,12 +166,34 @@ impl Tray {
             None,
         );
         let quit = MenuItem::with_id("quit", if chinese { "退出" } else { "Quit" }, true, None);
-        menu.append_items(&[&open, &toggle, &quit])?;
+        let local = MenuItem::with_id(
+            "local",
+            if chinese {
+                "返回本机"
+            } else {
+                "Return to this device"
+            },
+            true,
+            None,
+        );
+        let stop = MenuItem::with_id(
+            "stop screen",
+            if chinese {
+                "停止画面共享"
+            } else {
+                "Stop screen share"
+            },
+            true,
+            None,
+        );
+        menu.append_items(&[&open, &toggle, &local, &stop, &quit])?;
         let menu_action = dispatch.clone();
         MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
             match event.id.as_ref() {
                 "open" => menu_action(Action::Open),
                 "toggle" => menu_action(Action::Toggle),
+                "local" => menu_action(Action::Local),
+                "stop screen" => menu_action(Action::StopScreen),
                 "quit" => menu_action(Action::Quit),
                 _ => {}
             }

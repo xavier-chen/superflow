@@ -213,6 +213,7 @@ fn run() -> Result<()> {
         .enable_all()
         .build()?;
     let (stop, shutdown) = watch::channel(false);
+    let (stop_screen, screen_cancellation) = watch::channel(0u64);
     let live_audio: Arc<Mutex<Option<Arc<audio::Router>>>> = Arc::new(Mutex::new(None));
     if args.parent_watch {
         let stop = stop.clone();
@@ -235,6 +236,9 @@ fn run() -> Result<()> {
                         gain: f64,
                         save: bool,
                     },
+                    StopScreen {
+                        stop_screen: bool,
+                    },
                 }
                 let mut input_pipe = BufReader::new(std::io::stdin().lock());
                 loop {
@@ -247,6 +251,10 @@ fn run() -> Result<()> {
                     match serde_json::from_slice::<DesktopRequest>(&request) {
                         Ok(DesktopRequest::Focus { focus }) => {
                             input.lock().expect("input state").focus_desktop(&focus);
+                        }
+                        Ok(DesktopRequest::StopScreen { stop_screen: true }) => {
+                            stop_screen
+                                .send_modify(|generation| *generation = generation.wrapping_add(1));
                         }
                         Ok(DesktopRequest::Volume { device, gain, save })
                             if config::valid_name(&device) && (0.0..=2.0).contains(&gain) =>
@@ -314,6 +322,7 @@ fn run() -> Result<()> {
                     discover: !probe,
                     desktop: args.parent_watch,
                     window_input,
+                    screen_cancellation,
                 },
             )
             .await;
