@@ -21,6 +21,7 @@ import (
 	"github.com/quic-go/quic-go"
 	"superflow.local/superflow/internal/audio"
 	"superflow.local/superflow/internal/config"
+	"superflow.local/superflow/internal/discovery"
 	"superflow.local/superflow/internal/transport"
 	"superflow.local/superflow/internal/wire"
 )
@@ -150,6 +151,129 @@ func TestRustGoInputInterop(t *testing.T) {
 				expectLog(t, ctx, logs, "probe released 1 held keys")
 			}
 		})
+	}
+}
+
+func TestRustPairingCommandsProduceGoProfiles(t *testing.T) {
+	binary := os.Getenv("SUPERFLOW_RUST_BINARY")
+	if binary == "" {
+		t.Skip("set SUPERFLOW_RUST_BINARY to the built Rust preview")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	run := func(input string, args ...string) string {
+		t.Helper()
+		command := exec.CommandContext(ctx, binary, args...)
+		command.Stdin = strings.NewReader(input)
+		out, err := command.Output()
+		if err != nil {
+			t.Fatalf("Rust %s: %v", args[0], err)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	path := filepath.Join(t.TempDir(), "v2.json")
+	run("", "init", "--config", path, "--name", "Rust Pairing Hub", "--listen", "127.0.0.1:0")
+	hub, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := transport.ServerTLS(hub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := quic.ListenAddr(hub.Listen, cert, transport.Settings())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	address := listener.Addr().String()
+	code, err := hub.Code()
+	if err != nil || code != run("", "code", "--config", path) {
+		t.Fatal("Rust pairing code differs from the same Go profile")
+	}
+	invitation := run("", "invitation", "--config", path, "--address", address)
+	parsed, err := config.ParseInvitation(invitation)
+	if err != nil || parsed.Code != code || parsed.Addresses[0] != address {
+		t.Fatal("Go rejected the Rust invitation")
+	}
+	nodePath := filepath.Join(t.TempDir(), "v2.json")
+	run(invitation, "pair", "--config", nodePath, "--name", "Rust Pairing Node")
+	node, err := config.Load(nodePath)
+	if err != nil || node.Mode != "node" || node.Pin != hub.Pin || node.Secret != hub.Secret {
+		t.Fatal("Go rejected the Rust paired profile")
+	}
+	if err := exec.CommandContext(ctx, binary, "init", "--config", path, "--name", "Different").Run(); err == nil {
+		t.Fatal("initialization replaced an existing paired identity")
+	}
+	if code != run("", "code", "--config", path) {
+		t.Fatal("the existing pairing identity changed")
+	}
+	logs := startRust(t, ctx, binary, node, hub.Name, false)
+	conn, err := listener.Accept(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer, err := transport.Accept(ctx, conn, hub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	expectLog(t, ctx, logs, "peer connected: "+hub.Name)
+
+	logs = startRustProfile(t, ctx, binary, path, "", true, "--no-input")
+	newAddress := expectLog(t, ctx, logs, "Rust input hub listening on ")
+	newNode, err := config.New("node", "New Go Device")
+	if err != nil {
+		t.Fatal(err)
+	}
+	newNode.Input = false
+	if err := newNode.Pair(code, newAddress); err != nil {
+		t.Fatal(err)
+	}
+	paired, err := transport.Dial(ctx, newNode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer paired.Close()
+	expectLog(t, ctx, logs, "peer connected: New Go Device")
+	persisted, err := config.Load(path)
+	if err != nil || persisted.Pin != hub.Pin || len(persisted.Screens) != 2 ||
+		persisted.Screens[0] != hub.Screens[0] ||
+		persisted.Screens[1] != (config.Screen{Name: newNode.Name, X: 1}) {
+		t.Fatal("Rust did not preserve the old layout and save the new placement")
+	}
+}
+
+func TestRustDiscoversGoHub(t *testing.T) {
+	binary := os.Getenv("SUPERFLOW_RUST_BINARY")
+	if binary == "" || os.Getenv("SUPERFLOW_RUST_DISCOVERY") != "1" {
+		t.Skip("run the multicast fixture on an isolated network")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 7*time.Second)
+	defer cancel()
+	hub, err := config.New("hub", "Go Discovery Fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	browser, err := discovery.Start(ctx, func() discovery.Announcement {
+		return discovery.Announcement{
+			Protocol: "superflow/2", ID: hub.ID, Name: hub.Name, OS: runtime.GOOS,
+			Port: 42800, Pin: hub.Pin, Ready: true,
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer browser.Close()
+	out, err := exec.CommandContext(ctx, binary, "discover").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), hub.ID) || !strings.Contains(string(out), hub.Pin) {
+		t.Fatal("Rust did not discover the Go announcement")
+	}
+	if strings.Contains(string(out), hub.Secret) {
+		t.Fatal("discovery contains pairing credentials")
 	}
 }
 
@@ -496,14 +620,19 @@ func startRust(t *testing.T, ctx context.Context, binary string, cfg *config.Con
 	if err := config.Save(path, cfg); err != nil {
 		t.Fatal(err)
 	}
+	return startRustProfile(t, ctx, binary, path, peer, nativeX11)
+}
+
+func startRustProfile(t *testing.T, ctx context.Context, binary, path, peer string, native bool, extra ...string) <-chan string {
+	t.Helper()
 	args := []string{"--config", path, "--diagnostics"}
 	if peer != "" {
 		args = append(args, "--peer", peer)
 	}
-	if !nativeX11 {
+	if !native {
 		args = append(args, "--probe")
 	}
-	command := exec.CommandContext(ctx, binary, args...)
+	command := exec.CommandContext(ctx, binary, append(args, extra...)...)
 	output, err := command.StderrPipe()
 	if err != nil {
 		t.Fatal(err)

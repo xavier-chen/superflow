@@ -1,7 +1,9 @@
 use crate::{
     audio, clipboard,
     config::{Mode, Profile, Screen},
+    discovery,
     input::{Link, Shared},
+    settings,
     wire::{self, ClipboardText, Event, Hello, Kind},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -14,7 +16,7 @@ use rustls::{
 };
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::SocketAddr,
     sync::{Arc, Mutex},
     time::Duration,
@@ -247,6 +249,12 @@ fn admit(
                 x,
                 y: local.y,
             };
+            if let Some(path) = &profile.storage_path
+                && let Err(error) =
+                    settings::remember_screen(path, &profile.id, &state.layout, &screen)
+            {
+                eprintln!("could not save automatic screen placement: {error}");
+            }
             state.layout.push(screen.clone());
             layout.push(screen);
         }
@@ -509,33 +517,59 @@ async fn connect(
     endpoint: &Endpoint,
     profile: &Profile,
     peer_filter: Option<&str>,
+    browser: &discovery::Browser,
 ) -> Result<(Connection, Session)> {
-    for address in std::iter::once(&profile.server).chain(&profile.server_alternates) {
-        let addresses = match time::timeout(HANDSHAKE, lookup_host(address)).await {
-            Ok(Ok(addresses)) => addresses,
-            _ => continue,
+    let mut unique = HashSet::new();
+    let candidates = browser
+        .resolve(&profile.pin)
+        .into_iter()
+        .map(|address| address.to_string())
+        .chain(std::iter::once(profile.server.clone()))
+        .chain(profile.server_alternates.iter().cloned())
+        .filter(|address| unique.insert(address.clone()));
+    let mut dials = JoinSet::new();
+    for (index, address) in candidates.enumerate() {
+        let endpoint = endpoint.clone();
+        dials.spawn(async move {
+            time::sleep(Duration::from_millis((index as u64 * 120).min(720))).await;
+            time::timeout(HANDSHAKE, dial(endpoint, address))
+                .await
+                .ok()
+                .flatten()
+        });
+    }
+    while let Some(result) = dials.join_next().await {
+        let Ok(Some(connection)) = result else {
+            continue;
         };
-        for address in addresses {
-            let Ok(connecting) = endpoint.connect(address, "superflow") else {
-                continue;
-            };
-            let Ok(Ok(connection)) = time::timeout(HANDSHAKE, connecting).await else {
-                continue;
-            };
-            match time::timeout(
-                HANDSHAKE,
-                authenticate(&connection, profile, peer_filter, None),
-            )
-            .await
-            {
-                Ok(Ok(session)) => return Ok((connection, session)),
-                Ok(Err(err)) => eprintln!("paired handshake rejected: {err}"),
-                Err(_) => eprintln!("paired handshake timed out"),
-            }
-            connection.close(1_u32.into(), b"handshake rejected");
+        match time::timeout(
+            HANDSHAKE,
+            authenticate(&connection, profile, peer_filter, None),
+        )
+        .await
+        {
+            Ok(Ok(session)) => return Ok((connection, session)),
+            Ok(Err(err)) => eprintln!("paired handshake rejected: {err}"),
+            Err(_) => eprintln!("paired handshake timed out"),
         }
+        connection.close(1_u32.into(), b"handshake rejected");
     }
     bail!("could not establish a session with the pinned hub")
+}
+
+async fn dial(endpoint: Endpoint, address: String) -> Option<Connection> {
+    let mut attempts = JoinSet::new();
+    for address in lookup_host(address).await.ok()?.take(8) {
+        if let Ok(connecting) = endpoint.connect(address, "superflow") {
+            attempts.spawn(connecting);
+        }
+    }
+    while let Some(attempt) = attempts.join_next().await {
+        if let Ok(Ok(connection)) = attempt {
+            return Some(connection);
+        }
+    }
+    None
 }
 
 pub async fn run(
@@ -545,6 +579,7 @@ pub async fn run(
     audio: Option<Arc<audio::Router>>,
     mut shutdown: watch::Receiver<bool>,
     peer_filter: Option<String>,
+    discover: bool,
 ) -> Result<()> {
     match profile.mode {
         Mode::Hub => {
@@ -558,6 +593,20 @@ pub async fn run(
                 .context("resolve hub listen address")?;
             let address = addresses.next().context("no hub listen address")?;
             let endpoint = Endpoint::server(server_config(&profile)?, address)?;
+            let bound = endpoint.local_addr()?;
+            let announcement = if discover && !bound.ip().is_loopback() {
+                start_discovery(
+                    &profile,
+                    Some(discovery::Advertise {
+                        profile: &profile,
+                        port: bound.port(),
+                    }),
+                    shutdown.clone(),
+                )
+                .1
+            } else {
+                None
+            };
             let directory = Arc::new(Mutex::new(Directory {
                 active: HashMap::new(),
                 layout: profile.screens.clone(),
@@ -627,16 +676,28 @@ pub async fn run(
                 });
             }
             endpoint.close(0_u32.into(), b"preview stopped");
+            if let Some(task) = announcement {
+                task.abort();
+            }
             while workers.join_next().await.is_some() {}
             endpoint.wait_idle().await;
         }
         Mode::Node => {
             let mut endpoint = Endpoint::client("[::]:0".parse::<SocketAddr>()?)?;
             endpoint.set_default_client_config(client_config(&profile)?);
+            let loopback = profile
+                .server
+                .parse::<SocketAddr>()
+                .is_ok_and(|address| address.ip().is_loopback());
+            let (browser, discovery) = if discover && !loopback {
+                start_discovery(&profile, None, shutdown.clone())
+            } else {
+                (discovery::Browser::default(), None)
+            };
             loop {
                 let result = tokio::select! {
                     _ = shutdown.wait_for(|stop| *stop) => break,
-                    result = connect(&endpoint, &profile, peer_filter.as_deref()) => result,
+                    result = connect(&endpoint, &profile, peer_filter.as_deref(), &browser) => result,
                 };
                 match result {
                     Ok((connection, session)) => {
@@ -661,8 +722,25 @@ pub async fn run(
                 }
             }
             endpoint.close(0_u32.into(), b"preview stopped");
+            if let Some(task) = discovery {
+                task.abort();
+            }
             endpoint.wait_idle().await;
         }
     }
     Ok(())
+}
+
+fn start_discovery(
+    profile: &Profile,
+    advertise: Option<discovery::Advertise<'_>>,
+    shutdown: watch::Receiver<bool>,
+) -> (discovery::Browser, Option<tokio::task::JoinHandle<()>>) {
+    match discovery::Browser::start(profile.id.clone(), advertise, shutdown) {
+        Ok((browser, task)) => (browser, Some(task)),
+        Err(err) => {
+            eprintln!("local discovery unavailable: {err}");
+            (discovery::Browser::default(), None)
+        }
+    }
 }

@@ -3,7 +3,25 @@
 The Rust preview exchanges keyboard, mouse, clipboard text, system audio, and
 microphone audio with the v2 Go build. It has native input and audio backends
 for macOS, Linux X11, and Windows. Windows currently has build coverage.
-Screen sharing, discovery, and the desktop app are available in the Go build.
+Screen sharing and the desktop app are available in the Go build.
+
+## Create a workspace
+
+```sh
+superflow-rust init --name "Desk"
+superflow-rust invitation
+```
+
+Copy the invitation to the other device, run `superflow-rust pair --name "Laptop"`,
+and paste the invitation into the prompt. Start both devices with
+`superflow-rust run`. The default profile is in the user configuration
+directory under `SuperFlow`. Initialization and pairing preserve any
+existing profile. Use `--config` to create a separate workspace.
+
+`superflow-rust discover` lists active SuperFlow hubs on the local network.
+Already-paired nodes can follow an address change by matching the certificate
+fingerprint in the signed TLS handshake. Explicit addresses from the
+invitation remain available for fallback.
 
 ## Run on a paired Mac
 
@@ -19,13 +37,13 @@ try to capture the same input or listen on the same port. Keep the paired Go
 app running on the second computer. The Mac preview needs Accessibility and
 Input Monitoring for its signed application.
 
-The preview reads the existing profile without changing it. It reuses the
-device identity, pairing token, pinned certificate, and saved screen layout.
+The preview reuses the existing device identity, pairing token, pinned
+certificate, and saved screen layout.
 When the Rust preview joins as a node, it uses the coordinates supplied by
 the paired hub. A Rust hub can accept multiple paired devices and grants
-keyboard and mouse focus to one device at a time. Automatic placement lasts
-for the hub process lifetime. Press Ctrl+Alt+Esc to return to the local
-desktop during an outbound handoff.
+keyboard and mouse focus to one device at a time. New paired devices are
+added to the saved layout when automatic placement is enabled. Press
+Ctrl+Alt+Esc to return to the local desktop during an outbound handoff.
 
 ## Run on Linux X11
 
@@ -87,6 +105,9 @@ as a test fixture and checks that text reaches either side without echoing
 back to the sender. The audio fixture sends a synthetic system audio signal
 from Rust to Go and a synthetic microphone signal from Go to Rust using
 PCM and Opus.
+
+Set `SUPERFLOW_RUST_DISCOVERY=1` in a test environment with an isolated
+multicast-capable network to test discovery with the Go build.
 
 For a physical test, use each machine's own mouse to cross into the other
 machine. Check left Shift, right Shift, and releasing one while the other

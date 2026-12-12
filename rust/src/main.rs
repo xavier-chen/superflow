@@ -1,12 +1,14 @@
 mod audio;
 mod clipboard;
 mod config;
+mod discovery;
 mod input;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 mod session;
+mod settings;
 #[cfg(windows)]
 mod windows;
 mod wire;
@@ -26,6 +28,8 @@ struct Args {
     peer: Option<String>,
     diagnostics: bool,
     probe: bool,
+    no_input: bool,
+    no_clipboard: bool,
 }
 
 fn args() -> Result<Option<Args>> {
@@ -33,7 +37,12 @@ fn args() -> Result<Option<Args>> {
     let mut peer = None;
     let mut diagnostics = false;
     let mut probe = false;
-    let mut arguments = env::args_os().skip(1);
+    let mut no_input = false;
+    let mut no_clipboard = false;
+    let mut arguments = env::args_os().skip(1).peekable();
+    if arguments.peek().is_some_and(|arg| arg == "run") {
+        arguments.next();
+    }
     while let Some(argument) = arguments.next() {
         match argument.to_str() {
             Some("--config") => {
@@ -52,10 +61,19 @@ fn args() -> Result<Option<Args>> {
             }
             Some("--diagnostics") => diagnostics = true,
             Some("--probe") => probe = true,
+            Some("--no-input") => no_input = true,
+            Some("--no-clipboard") => no_clipboard = true,
             Some("--help" | "-h") => {
                 println!(
-                    "superflow-rust --config PATH [--peer NAME] [--diagnostics]\n\
-                    Input, clipboard, and audio preview for an existing Go v2 profile.\n\
+                    "SuperFlow Rust preview\n\
+                    superflow-rust run [--config PATH] [--peer NAME] [--diagnostics]\n\
+                    superflow-rust init [--config PATH] [--name NAME] [--listen HOST:PORT]\n\
+                    superflow-rust pair [--config PATH] [--name NAME] [--server HOST:PORT]\n\
+                    superflow-rust invitation [--config PATH] [--address HOST:PORT]\n\
+                    superflow-rust code [--config PATH]\n\
+                    superflow-rust doctor [--config PATH]\n\
+                    superflow-rust discover\n\
+                    superflow-rust version\n\
                     superflow-rust audio-devices\n\
                     superflow-rust audio-capture [--device ID] [--loopback]\n\
                     superflow-rust audio-play [--device ID]\n\
@@ -66,7 +84,7 @@ fn args() -> Result<Option<Args>> {
             _ => bail!("unknown argument; see --help"),
         }
     }
-    let config = config.context("pass the existing Go profile with --config PATH")?;
+    let config = config.map_or_else(settings::default_path, Ok)?;
     if let Some(name) = &peer {
         ensure!(config::valid_name(name), "invalid peer name");
     }
@@ -75,6 +93,8 @@ fn args() -> Result<Option<Args>> {
         peer,
         diagnostics,
         probe,
+        no_input,
+        no_clipboard,
     }))
 }
 
@@ -137,12 +157,19 @@ async fn wait_for_signal() {
 }
 
 fn run() -> Result<()> {
-    if audio_command()? {
+    if settings::cli()? || audio_command()? {
         return Ok(());
     }
     let Some(args) = args()? else { return Ok(()) };
-    let profile = config::Profile::load(&args.config)?;
+    let mut profile = config::Profile::load(&args.config)?;
+    ensure!(
+        profile.mode == config::Mode::Hub || !profile.server.is_empty(),
+        "pair this device before starting SuperFlow"
+    );
+    profile.input &= !args.no_input;
+    profile.clipboard &= !args.no_clipboard;
     if args.probe {
+        profile.storage_path = None;
         match profile.mode {
             config::Mode::Hub => ensure!(
                 loopback(&profile.listen),
@@ -188,7 +215,10 @@ fn run() -> Result<()> {
                     audio::Router::start(profile.audio.clone(), shutdown.clone());
                 (Some(audio), workers)
             };
-            let result = session::run(profile, input, clipboard, audio, shutdown, args.peer).await;
+            let result = session::run(
+                profile, input, clipboard, audio, shutdown, args.peer, !probe,
+            )
+            .await;
             stop.send_replace(true);
             while audio_workers.join_next().await.is_some() {}
             result

@@ -2,10 +2,10 @@ use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::File,
     io::Read,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -15,14 +15,14 @@ pub struct Screen {
     pub y: i32,
 }
 
-#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
     Hub,
     Node,
 }
 
-#[derive(Clone, Copy, Default, Deserialize)]
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AudioCodec {
     Auto,
@@ -31,7 +31,7 @@ pub enum AudioCodec {
     Opus,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Audio {
     pub codec: AudioCodec,
@@ -59,11 +59,12 @@ impl Default for Audio {
     }
 }
 
-// Read the existing Go profile. Keep the extra fields on disk and never
-// serialize this type, which contains credentials.
-#[derive(Deserialize)]
+// Keep transport credentials in the private profile and preserve extra Go settings.
+#[derive(Deserialize, Serialize)]
 pub struct Profile {
-    version: u8,
+    #[serde(skip)]
+    pub storage_path: Option<PathBuf>,
+    pub version: u8,
     pub id: String,
     pub name: String,
     pub mode: Mode,
@@ -87,6 +88,8 @@ pub struct Profile {
     pub screens: Vec<Screen>,
     #[serde(default)]
     pub audio: Audio,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 impl Profile {
@@ -97,12 +100,13 @@ impl Profile {
             .take((1 << 20) + 1)
             .read_to_end(&mut json)?;
         ensure!(json.len() <= 1 << 20, "profile exceeds 1 MiB");
-        let profile: Self = serde_json::from_slice(&json).context("invalid v2 profile")?;
+        let mut profile: Self = serde_json::from_slice(&json).context("invalid v2 profile")?;
         profile.validate()?;
+        profile.storage_path = Some(path.into());
         Ok(profile)
     }
 
-    fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         ensure!(self.version == 2, "the preview requires a v2 Go profile");
         ensure!(
             valid_id(&self.id) && valid_name(&self.name),
@@ -112,20 +116,34 @@ impl Profile {
             URL_SAFE_NO_PAD.decode(&self.secret)?.len() == 32,
             "invalid pairing secret"
         );
-        self.fingerprint()?;
+        if self.mode == Mode::Hub || !self.server.is_empty() {
+            self.fingerprint()?;
+        }
         ensure!(
             self.server_alternates.len() <= 15,
             "too many alternate addresses"
         );
         match self.mode {
             Mode::Hub => ensure!(
-                self.listen.contains(':')
+                valid_address(&self.listen, true)
                     && !self.certificate.is_empty()
                     && !self.private_key.is_empty(),
                 "missing hub address or TLS identity"
             ),
-            Mode::Node => ensure!(!self.server.is_empty(), "missing paired hub address"),
+            Mode::Node if !self.server.is_empty() => {
+                ensure!(
+                    valid_address(&self.server, false),
+                    "invalid paired hub address"
+                );
+            }
+            Mode::Node => {}
         }
+        ensure!(
+            self.server_alternates
+                .iter()
+                .all(|address| valid_address(address, false)),
+            "invalid alternate hub address"
+        );
         let mut names = HashSet::new();
         let mut positions = HashSet::new();
         for screen in &self.screens {
@@ -167,6 +185,23 @@ impl Profile {
             .try_into()
             .map_err(|_| anyhow::anyhow!("invalid pinned certificate fingerprint"))
     }
+}
+
+pub fn valid_address(address: &str, listener: bool) -> bool {
+    let Some((host, port)) = address.rsplit_once(':') else {
+        return false;
+    };
+    let host_valid =
+        if let Some(bracketed) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+            let ip = bracketed.split_once('%').map_or(bracketed, |(ip, _)| ip);
+            ip.parse::<std::net::Ipv6Addr>().is_ok()
+        } else {
+            (listener || !host.is_empty())
+                && host
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+        };
+    host_valid && port.parse::<u16>().is_ok_and(|port| listener || port != 0)
 }
 
 pub fn valid_name(s: &str) -> bool {
