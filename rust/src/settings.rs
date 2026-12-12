@@ -87,6 +87,46 @@ pub fn default_path() -> Result<PathBuf> {
     Ok(dir.join("SuperFlow").join("v2.json"))
 }
 
+pub fn load_compatible(path: &Path) -> Result<Profile> {
+    let result = Profile::load(path);
+    if result
+        .as_ref()
+        .err()
+        .and_then(|e| e.downcast_ref::<io::Error>())
+        .is_none_or(|e| e.kind() != io::ErrorKind::NotFound)
+        || !default_path().is_ok_and(|default| default == path)
+    {
+        return result;
+    }
+    let root = path
+        .parent()
+        .and_then(Path::parent)
+        .context("invalid default profile path")?;
+    let previous = root.join("SoundFlow").join("v2.json");
+    let profile = match Profile::load(&previous) {
+        Ok(profile) => profile,
+        Err(error)
+            if error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+        {
+            return result;
+        }
+        Err(error) => return Err(error),
+    };
+    match save_new(path, &profile) {
+        Ok(()) => Profile::load(path),
+        Err(error)
+            if error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::AlreadyExists) =>
+        {
+            Profile::load(path)
+        }
+        Err(error) => Err(error.context("migrate the existing SuperFlow configuration")),
+    }
+}
+
 pub fn new_profile(mode: Mode, name: String, listen: String) -> Result<Profile> {
     let mut identity = [0; 16];
     let mut secret = [0; 32];
@@ -246,6 +286,16 @@ pub fn pair_invitation(profile: &mut Profile, value: &str, server: Option<String
     apply_pair(profile, &invitation.code, addresses)
 }
 
+pub fn pair(profile: &mut Profile, value: &str, server: Option<String>) -> Result<()> {
+    if value.starts_with(INVITATION_PREFIX) {
+        pair_invitation(profile, value, server)
+    } else {
+        let server =
+            server.context("enter the host and port when pairing with a SuperFlow code")?;
+        apply_pair(profile, value, vec![server])
+    }
+}
+
 pub fn invitation_for(profile: &Profile, mut addresses: Vec<String>) -> Result<String> {
     let code = pairing_code(profile)?;
     if addresses.is_empty() {
@@ -374,14 +424,7 @@ pub fn cli() -> Result<bool> {
                 let mut secret = String::new();
                 BufReader::new(io::stdin().lock().take(8193)).read_line(&mut secret)?;
                 ensure!(secret.len() <= 8192, "pairing input is too long");
-                if secret.trim().starts_with(INVITATION_PREFIX) {
-                    pair_invitation(&mut profile, secret.trim(), options.server)?;
-                } else {
-                    let server = options
-                        .server
-                        .context("pass --server HOST:PORT with the pairing code")?;
-                    apply_pair(&mut profile, secret.trim(), vec![server])?;
-                }
+                pair(&mut profile, secret.trim(), options.server)?;
             } else {
                 ensure!(options.peers.len() < 64, "too many devices in the layout");
                 for (index, peer) in options.peers.into_iter().enumerate() {
@@ -395,13 +438,13 @@ pub fn cli() -> Result<bool> {
             save_new(&path, &profile)?;
             println!("Saved profile at {}", path.display());
         }
-        "code" => println!("{}", pairing_code(&Profile::load(&path)?)?),
+        "code" => println!("{}", pairing_code(&load_compatible(&path)?)?),
         "invitation" => {
-            let profile = Profile::load(&path)?;
+            let profile = load_compatible(&path)?;
             println!("{}", invitation_for(&profile, options.addresses)?);
         }
         "doctor" => {
-            let profile = Profile::load(&path)?;
+            let profile = load_compatible(&path)?;
             println!(
                 "SuperFlow Rust preview {}\nPlatform: {}/{}\nProfile: {}\nDevice: {} ({:?})\nKeyboard and mouse: {}\nClipboard: {}\nOpus: built in",
                 env!("CARGO_PKG_VERSION"),

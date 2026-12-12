@@ -1,0 +1,3 @@
+"NSLocalNetworkUsageDescription" = "SuperFlow 连接局域网内已配对的设备，用于共享键鼠、剪贴板、声音和画面。";
+"NSMicrophoneUsageDescription" = "开启麦克风共享时，SuperFlow 会采集麦克风声音。";
+"NSAudioCaptureUsageDescription" = "开启系统声音共享时，SuperFlow 会采集系统声音。";

@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key><string>io.github.xavier-chen.superflow.rust-preview</string>
+    <key>CFBundleName</key><string>SuperFlow Rust Preview</string>
+    <key>CFBundleDisplayName</key><string>SuperFlow Rust Preview</string>
+    <key>CFBundleDevelopmentRegion</key><string>en</string>
+    <key>CFBundleExecutable</key><string>superflow-rust</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>@VERSION@</string>
+    <key>CFBundleVersion</key><string>@VERSION@</string>
+    <key>CFBundleIconFile</key><string>SuperFlow.icns</string>
+    <key>LSMinimumSystemVersion</key><string>14.2</string>
+    <key>LSUIElement</key><true/>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSLocalNetworkUsageDescription</key><string>SuperFlow connects to paired devices on your local network for keyboard, mouse, clipboard, audio, and screen sharing.</string>
+    <key>NSMicrophoneUsageDescription</key><string>SuperFlow records your microphone when you turn on microphone sharing.</string>
+    <key>NSAudioCaptureUsageDescription</key><string>SuperFlow captures system sound when you turn on system sound sharing.</string>
+</dict>
+</plist>

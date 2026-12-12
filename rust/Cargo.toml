@@ -3,9 +3,14 @@ name = "superflow-rust"
 version = "0.1.0"
 edition = "2024"
 publish = false
+default-run = "superflow-rust"
 
 [features]
 desktop = ["dep:eframe", "dep:png", "dep:sys-locale", "dep:ksni", "dep:tray-icon", "dep:windows"]
+
+[[bin]]
+name = "superflow-package"
+path = "tools/package.rs"
 
 [dependencies]
 anyhow = "1"

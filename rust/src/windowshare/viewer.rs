@@ -29,8 +29,8 @@ use winit::{
     dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
     event::{MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy, OwnedDisplayHandle},
-    keyboard::{KeyCode, PhysicalKey},
-    window::{Window, WindowId},
+    keyboard::{KeyCode, ModifiersState, PhysicalKey},
+    window::{Fullscreen, Window, WindowId},
 };
 
 type ViewerSend = Box<dyn AsyncWrite + Send + Unpin>;
@@ -52,6 +52,7 @@ pub fn cli() -> Result<bool> {
     let mut id = None;
     let mut control = false;
     let mut resize = false;
+    let mut native = false;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--config") => {
@@ -61,6 +62,7 @@ pub fn cli() -> Result<bool> {
             Some("--id") if select => id = Some(option(&mut args, "window ID")?.parse::<u32>()?),
             Some("--control") if select => control = true,
             Some("--resize") if select => resize = true,
+            Some("--native") if command == "window-view" => native = true,
             _ => bail!("unknown window viewer option"),
         }
     }
@@ -107,7 +109,7 @@ pub fn cli() -> Result<bool> {
                 Box::new(receive) as ViewerReceive,
             ))
         })?;
-        play(runtime, offer, send, receive)?;
+        play(runtime, offer, send, receive, false)?;
         return Ok(true);
     }
     let (connection, mut send, mut receive) = runtime.block_on(async {
@@ -146,7 +148,7 @@ pub fn cli() -> Result<bool> {
             read_offer(&mut receive).await
         })?;
         let _connection = connection;
-        play(runtime, offer, send, receive)?;
+        play(runtime, offer, send, receive, native)?;
         return Ok(true);
     }
     println!("{}", serde_json::to_string_pretty(&targets)?);
@@ -251,6 +253,9 @@ struct Viewer {
     cursor: Option<PhysicalPosition<f64>>,
     error: Option<String>,
     active: bool,
+    native: bool,
+    modifiers: ModifiersState,
+    shortcut_held: [bool; 2],
 }
 
 fn play(
@@ -258,8 +263,15 @@ fn play(
     offer: Offer,
     send: ViewerSend,
     receive: ViewerReceive,
+    native: bool,
 ) -> Result<()> {
-    let event_loop = EventLoop::<Update>::with_user_event().build()?;
+    let mut builder = EventLoop::<Update>::with_user_event();
+    #[cfg(target_os = "macos")]
+    {
+        use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
+        builder.with_activation_policy(ActivationPolicy::Accessory);
+    }
+    let event_loop = builder.build()?;
     let graphics = softbuffer::Context::new(event_loop.owned_display_handle())
         .map_err(|err| anyhow!("{err}"))?;
     let proxy = event_loop.create_proxy();
@@ -291,6 +303,9 @@ fn play(
         cursor: None,
         error: None,
         active: false,
+        native,
+        modifiers: ModifiersState::default(),
+        shortcut_held: [false; 2],
     };
     event_loop.run_app(&mut viewer)?;
     worker.abort();
@@ -396,14 +411,14 @@ async fn stream(
 }
 
 impl Viewer {
-    fn viewport(size: PhysicalSize<u32>, scale: f64) -> Viewport {
+    fn viewport(&self, size: PhysicalSize<u32>, scale: f64) -> Viewport {
         let logical = size.to_logical::<u32>(scale);
         Viewport {
             width: logical.width.clamp(64, 8192),
             height: logical.height.clamp(64, 8192),
             pixel_width: size.width.clamp(64, 16384),
             pixel_height: size.height.clamp(64, 16384),
-            native: false,
+            native: self.native,
         }
     }
 
@@ -424,16 +439,25 @@ impl Viewer {
         }
     }
 
-    fn rect(&self, size: PhysicalSize<u32>) -> Option<(u32, u32, u32, u32)> {
+    fn rect(&self, size: PhysicalSize<u32>) -> Option<(i64, i64, u32, u32)> {
+        if size.width == 0 || size.height == 0 {
+            return None;
+        }
         let frame = self.current.as_ref()?;
         let (w, h) = (frame.layout.width, frame.layout.height);
-        let scale =
-            (f64::from(size.width) / f64::from(w)).min(f64::from(size.height) / f64::from(h));
-        let width = (f64::from(w) * scale) as u32;
-        let height = (f64::from(h) * scale) as u32;
-        (width > 0 && height > 0).then_some((
-            (size.width - width) / 2,
-            (size.height - height) / 2,
+        let (width, height) = if self.native {
+            (w, h)
+        } else {
+            let scale =
+                (f64::from(size.width) / f64::from(w)).min(f64::from(size.height) / f64::from(h));
+            (
+                ((f64::from(w) * scale) as u32).max(1),
+                ((f64::from(h) * scale) as u32).max(1),
+            )
+        };
+        Some((
+            (i64::from(size.width) - i64::from(width)) / 2,
+            (i64::from(size.height) - i64::from(height)) / 2,
             width,
             height,
         ))
@@ -442,8 +466,8 @@ impl Viewer {
     fn pointer(&self) -> Option<(f64, f64)> {
         let cursor = self.cursor?;
         let (left, top, width, height) = self.rect(self.window.as_ref()?.inner_size())?;
-        let x = (cursor.x - f64::from(left)) / f64::from(width);
-        let y = (cursor.y - f64::from(top)) / f64::from(height);
+        let x = (cursor.x - left as f64) / f64::from(width);
+        let y = (cursor.y - top as f64) / f64::from(height);
         ((0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y)).then_some((x, y))
     }
 
@@ -463,15 +487,18 @@ impl Viewer {
         target.fill(0x191b1d);
         if let (Some((left, top, width, height)), Some(frame)) = (rect, &self.current) {
             let src_width = frame.layout.width as usize;
-            for row in 0..height {
-                let y =
-                    (u64::from(row) * u64::from(frame.layout.height) / u64::from(height)) as usize;
-                let offset = ((row + top) * size.width + left) as usize;
-                for (x, pixel) in target[offset..offset + width as usize]
+            let start_x = left.max(0) as usize;
+            let end_x = (left + i64::from(width)).min(i64::from(size.width)) as usize;
+            let end_y = (top + i64::from(height)).min(i64::from(size.height));
+            for row in top.max(0)..end_y {
+                let y = (row - top) as usize * frame.layout.height as usize / height as usize;
+                let offset = row as usize * size.width as usize;
+                let src_x = (start_x as i64 - left) as usize;
+                for (x, pixel) in target[offset + start_x..offset + end_x]
                     .iter_mut()
                     .enumerate()
                 {
-                    *pixel = frame.image[y * src_width + x * src_width / width as usize];
+                    *pixel = frame.image[y * src_width + (src_x + x) * src_width / width as usize];
                 }
             }
         }
@@ -497,10 +524,9 @@ impl ApplicationHandler<Update> for Viewer {
                 softbuffer::Surface::new(&self.graphics, window.clone())
                     .map_err(|err| anyhow!("{err}"))?,
             );
-            self.viewport.send_replace(Some(Self::viewport(
-                window.inner_size(),
-                window.scale_factor(),
-            )));
+            self.viewport.send_replace(Some(
+                self.viewport(window.inner_size(), window.scale_factor()),
+            ));
             self.window = Some(window);
             Ok::<_, anyhow::Error>(())
         })();
@@ -546,7 +572,7 @@ impl ApplicationHandler<Update> for Viewer {
             WindowEvent::Resized(size) => {
                 if size.width != 0 && size.height != 0 {
                     self.viewport
-                        .send_replace(Some(Self::viewport(size, window.scale_factor())));
+                        .send_replace(Some(self.viewport(size, window.scale_factor())));
                     window.request_redraw();
                 }
             }
@@ -556,6 +582,7 @@ impl ApplicationHandler<Update> for Viewer {
                     event_loop.exit();
                 }
             }
+            WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
             WindowEvent::Focused(false) | WindowEvent::CursorLeft { .. } => {
                 self.cursor = None;
                 self.motion.send_replace(None);
@@ -616,9 +643,43 @@ impl ApplicationHandler<Update> for Viewer {
                 is_synthetic: false,
                 ..
             } => {
-                if let PhysicalKey::Code(code) = event.physical_key
-                    && let Some(key) = hid(code)
-                {
+                let PhysicalKey::Code(code) = event.physical_key else {
+                    return;
+                };
+                let shortcut = match code {
+                    KeyCode::F10 => Some(0),
+                    KeyCode::F11 => Some(1),
+                    _ => None,
+                };
+                if let Some(index) = shortcut {
+                    if self.shortcut_held[index] {
+                        self.shortcut_held[index] = event.state.is_pressed();
+                        return;
+                    }
+                    if self.modifiers.control_key()
+                        && self.modifiers.alt_key()
+                        && event.state.is_pressed()
+                        && !event.repeat
+                    {
+                        self.shortcut_held[index] = true;
+                        if code == KeyCode::F10 {
+                            self.native = !self.native;
+                            self.viewport.send_replace(Some(
+                                self.viewport(window.inner_size(), window.scale_factor()),
+                            ));
+                            window.request_redraw();
+                        } else {
+                            window.set_fullscreen(
+                                window
+                                    .fullscreen()
+                                    .is_none()
+                                    .then_some(Fullscreen::Borderless(None)),
+                            );
+                        }
+                        return;
+                    }
+                }
+                if let Some(key) = hid(code) {
                     self.emit(
                         Event {
                             key,

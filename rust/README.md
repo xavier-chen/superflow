@@ -7,7 +7,7 @@ On Linux X11, the Rust preview can send a window or a display to a paired
 Go viewer over H.264. It supports viewport matching, resizing an application
 window, and controlling the shared source. The Rust viewer can open windows
 or displays from a paired Go or Rust hub.
-On macOS 14 or later, the Rust preview can send a window or display using
+On macOS 14.2 or later, the Rust preview can send a window or display using
 ScreenCaptureKit. Capturing requires Screen & System Audio Recording
 permission. Accessibility permission enables input to the focused source
 and resizing for application windows.
@@ -20,7 +20,9 @@ rust/target/release/superflow-rust ui
 ```
 
 The desktop preview can create or join a workspace, manage devices and audio
-routes, and switch between English and Simplified Chinese. Drag devices in
+routes, and follow the system language or use English or Simplified Chinese.
+It inherits the existing Go desktop language and reconnect preference on
+first launch. Drag devices in
 the layout editor to set their positions. The workspace shows round-trip
 latency and transfer rates, and connected peers have individual system
 sound volume controls. Closing the
@@ -38,6 +40,28 @@ Use `superflow-rust install` to register the preview for the current user.
 On macOS, run it from a packaged `SuperFlow Rust Preview.app`. Use
 `superflow-rust autostart enable` or `autostart disable` to control background
 sharing at sign-in. The preview has its own application and startup entries.
+
+## Package the desktop preview
+
+Build the target binary with the `desktop` feature and pass it to the Rust
+packager. For example, on an Apple silicon Mac:
+
+```sh
+MACOSX_DEPLOYMENT_TARGET=14.2 cargo build --locked --release \
+  --features desktop --bin superflow-rust --target aarch64-apple-darwin \
+  --manifest-path rust/Cargo.toml
+cargo run --locked --bin superflow-package --manifest-path rust/Cargo.toml -- \
+  rust/target/aarch64-apple-darwin/release/superflow-rust \
+  aarch64-apple-darwin dist/superflow-rust-preview
+```
+
+Use the target executable and matching Rust target triple for Windows or
+Linux. Windows ZIP packaging uses the system `tar` with ZIP support. Linux
+uses `.tar.gz`. The macOS ZIP contains an application bundle signed locally.
+For a Developer ID build, pass `SUPERFLOW_MAC_SIGNING_IDENTITY` to the
+packager and notarize the resulting archive before distributing it. Each
+archive contains setup instructions and third-party notices generated from
+the target's locked dependencies.
 
 ## Create a workspace
 
@@ -113,6 +137,11 @@ same IDs used in Go profiles. Routes starting with `@self audio-capture` or
 desktop's PulseAudio or PipeWire-Pulse service. Building on Debian-family
 distributions requires `pkg-config` and `libasound2-dev`.
 
+The **Share system sound** preset uses the selected system output's native
+loopback. On macOS, that requires macOS 14.6 or later and the system audio
+permission. An existing Go route for a virtual audio input continues to
+work. [CPAL platform requirements](https://github.com/RustAudio/cpal/blob/v0.18.2/README.md)
+
 ## View a remote window
 
 Use the paired node's profile while the node's background service is stopped.
@@ -124,7 +153,9 @@ superflow-rust window-view --id 123 --control --resize
 
 Pass `--kind display` to either command for a desktop display. To view without
 control, omit `--control` and `--resize`. The viewer preserves the source
-aspect ratio and requests a stream at the window's pixel size. On Debian-family
+aspect ratio and requests a stream at the window's pixel size. Press
+Ctrl+Alt+F10 to switch between matching and original pixels. Press
+Ctrl+Alt+F11 to toggle full screen. On Debian-family
 systems, the native X11 viewer uses the `libxkbcommon-x11-0` runtime package.
 
 ## Tests

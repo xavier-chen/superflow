@@ -2,10 +2,11 @@ mod advanced;
 mod engine;
 mod install;
 mod media;
+mod preferences;
 mod tray;
 
 use crate::{
-    config::{AudioCodec, Mode, Profile, Screen},
+    config::{Audio, AudioCodec, Mode, Profile, Screen},
     settings,
 };
 use anyhow::{Context, Result, anyhow, bail};
@@ -14,11 +15,12 @@ use eframe::egui::{
     Margin, RichText, Sense, Stroke, Vec2,
 };
 use engine::Engine;
+use preferences::{Language, Legacy};
 use std::{
     env,
     fs::{self, OpenOptions},
     io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         mpsc::{self, Receiver},
@@ -82,7 +84,7 @@ pub fn cli() -> Result<bool> {
         }
         std::fs::TryLockError::Error(error) => error.into(),
     })?;
-    let profile = match Profile::load(&path) {
+    let profile = match settings::load_compatible(&path) {
         Ok(profile) => Some(profile),
         Err(error)
             if error
@@ -143,6 +145,36 @@ struct AudioDevice {
     name: String,
 }
 
+#[derive(Clone, Copy)]
+enum AudioPreset {
+    Listen,
+    Share,
+    Off,
+}
+
+impl AudioPreset {
+    fn apply(self, audio: &mut Audio) {
+        match self {
+            Self::Listen => {
+                audio.send_system.clear();
+                audio.play_system = vec!["@self".into(), "audio-play".into()];
+            }
+            Self::Share => {
+                audio.send_system =
+                    vec!["@self".into(), "audio-capture".into(), "--loopback".into()];
+                audio.play_system.clear();
+            }
+            Self::Off => {
+                audio.send_system.clear();
+                audio.play_system.clear();
+                audio.send_microphone.clear();
+                audio.play_microphone.clear();
+            }
+        }
+        audio.codec = AudioCodec::Auto;
+    }
+}
+
 struct GainEditor {
     peer: String,
     gain: f64,
@@ -166,10 +198,13 @@ struct Desktop {
     background: bool,
     quitting: bool,
     chinese: bool,
+    language: Language,
     page: Page,
     join: bool,
     name: String,
     invitation: String,
+    manual_server: String,
+    invite: bool,
     status: Option<(bool, String)>,
     layout: Option<Vec<Screen>>,
     advanced: Option<advanced::Advanced>,
@@ -177,17 +212,21 @@ struct Desktop {
     media_share: Option<media::Share>,
     audio_devices: Option<Vec<AudioDevice>>,
     audio_draft: Option<crate::config::Audio>,
+    audio_advanced: bool,
     gain: Option<GainEditor>,
     resume: bool,
+    close_to_tray: bool,
     refreshed_at: Instant,
 }
 
 impl Desktop {
     fn new(path: PathBuf, profile: Option<Profile>, background: bool, context: &UiContext) -> Self {
-        let chinese = fs::read_to_string(path.with_extension("desktop-language")).map_or_else(
-            |_| sys_locale::get_locale().is_some_and(|locale| locale.starts_with("zh")),
-            |language| language.trim() == "zh-CN",
-        );
+        let legacy = Legacy::for_profile(&path);
+        let language = fs::read_to_string(path.with_extension("desktop-language"))
+            .ok()
+            .or(legacy.language)
+            .map_or(Language::System, |code| Language::from_code(&code));
+        let chinese = language.chinese();
         configure(context);
         let (send, tray_events) = mpsc::channel();
         let dispatch = {
@@ -200,7 +239,9 @@ impl Desktop {
         let tray = Tray::start(dispatch, chinese).ok();
         let tray_ready = tray.is_some();
         let background = background && profile.is_some();
-        let resume = path.with_extension("desktop-resume").is_file();
+        let resume = saved_switch(&path, "desktop-resume", legacy.resume.unwrap_or(false));
+        let close_to_tray =
+            saved_switch(&path, "desktop-close", legacy.close_to_tray.unwrap_or(true));
         let mut app = Self {
             path,
             profile,
@@ -211,10 +252,13 @@ impl Desktop {
             background,
             quitting: false,
             chinese,
+            language,
             page: Page::Workspace,
             join: false,
             name: String::new(),
             invitation: String::new(),
+            manual_server: String::new(),
+            invite: false,
             status: None,
             layout: None,
             advanced: None,
@@ -222,8 +266,10 @@ impl Desktop {
             media_share: None,
             audio_devices: None,
             audio_draft: None,
+            audio_advanced: false,
             gain: None,
             resume,
+            close_to_tray,
             refreshed_at: Instant::now(),
         };
         if background || resume {
@@ -266,6 +312,59 @@ impl Desktop {
         }
     }
 
+    fn reveal(context: &UiContext) {
+        context.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        context.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        context.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    fn invitation_window(&mut self, context: &UiContext) {
+        if !self.invite {
+            return;
+        }
+        let mut open = true;
+        let mut copy = false;
+        let mut placement = self
+            .profile
+            .as_ref()
+            .is_some_and(|profile| profile.auto_layout);
+        let hub = self
+            .profile
+            .as_ref()
+            .is_some_and(|profile| profile.mode == Mode::Hub);
+        egui::Window::new(self.text("Add device", "添加设备"))
+            .collapsible(false).open(&mut open).show(context, |ui| {
+                if !hub {
+                    ui.label(self.text("Open SuperFlow on the device that created this workspace to copy its invitation.", "请在创建工作区的设备上打开 SuperFlow 并复制邀请。"));
+                    return;
+                }
+                ui.label(self.text("Paste this invitation into SuperFlow on the device you want to add.", "在要添加的设备上打开 SuperFlow，并粘贴此邀请。"));
+                ui.checkbox(&mut placement, self.text("Place new devices automatically", "自动安排新设备的位置"));
+                copy = primary(ui, self.text("Copy invitation", "复制邀请")).clicked();
+            });
+        self.invite = open && !copy;
+        if copy {
+            if self
+                .profile
+                .as_ref()
+                .is_some_and(|profile| profile.auto_layout != placement)
+            {
+                self.edit_profile(context, |profile| profile.auto_layout = placement);
+            }
+            if let Some(profile) = &self.profile {
+                let result = settings::invitation_for(profile, Vec::new())
+                    .map(|invitation| context.copy_text(invitation));
+                match result {
+                    Ok(()) => {
+                        self.status =
+                            Some((false, self.text("Invitation copied", "邀请已复制").into()))
+                    }
+                    Err(error) => self.set_status(Err(error)),
+                }
+            }
+        }
+    }
+
     fn create(&mut self, mode: Mode, context: &UiContext) {
         let result = (|| {
             let name = if self.name.trim().is_empty() {
@@ -291,7 +390,12 @@ impl Desktop {
                     && env::var_os("DISPLAY").is_some();
             }
             if mode == Mode::Node {
-                settings::pair_invitation(&mut profile, self.invitation.trim(), None)?;
+                let server = self.manual_server.trim();
+                settings::pair(
+                    &mut profile,
+                    self.invitation.trim(),
+                    (!server.is_empty()).then(|| server.into()),
+                )?;
             }
             settings::save_new(&self.path, &profile)?;
             self.profile = Some(profile);
@@ -395,6 +499,14 @@ impl Desktop {
                         .hint_text("superflow://connect/…")
                         .desired_width(f32::INFINITY),
                 );
+                if self.invitation.trim().starts_with("SF2-") {
+                    ui.label(self.text("Host address and port", "主机地址及端口"));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.manual_server)
+                            .hint_text("192.168.1.10:42800")
+                            .desired_width(f32::INFINITY),
+                    );
+                }
             }
             ui.add_space(17.0);
             let button = if self.join {
@@ -456,22 +568,8 @@ impl Desktop {
                     if primary(ui, label).clicked() {
                         self.toggle(ui.ctx());
                     }
-                    if hub
-                        && ui
-                            .button(self.text("Copy invitation", "复制邀请"))
-                            .clicked()
-                        && let Some(profile) = &self.profile
-                    {
-                        match settings::invitation_for(profile, Vec::new()) {
-                            Ok(invitation) => {
-                                ui.ctx().copy_text(invitation);
-                                self.status = Some((
-                                    false,
-                                    self.text("Invitation copied", "邀请已复制").into(),
-                                ));
-                            }
-                            Err(error) => self.status = Some((true, error.to_string())),
-                        }
+                    if hub && ui.button(self.text("Add device", "添加设备")).clicked() {
+                        self.invite = true;
                     }
                 });
             });
@@ -661,16 +759,25 @@ impl Desktop {
                 )
                 .changed()
             {
-                let flag = self.path.with_extension("desktop-resume");
-                let result = if self.resume {
-                    fs::write(flag, b"enabled\n")
-                } else {
-                    match fs::remove_file(flag) {
-                        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-                        result => result,
-                    }
-                };
-                self.set_status(result.map_err(Into::into));
+                self.set_status(write_switch(&self.path, "desktop-resume", self.resume));
+            }
+            if !cfg!(target_os = "macos")
+                && ui
+                    .checkbox(
+                        &mut self.close_to_tray,
+                        if self.chinese {
+                            "关闭窗口后继续共享"
+                        } else {
+                            "Keep sharing when the window closes"
+                        },
+                    )
+                    .changed()
+            {
+                self.set_status(write_switch(
+                    &self.path,
+                    "desktop-close",
+                    self.close_to_tray,
+                ));
             }
             ui.add_space(17.0);
             self.language(ui);
@@ -701,20 +808,47 @@ impl Desktop {
                     self.set_status(install::set_autostart(&self.path, auto));
                 }
             });
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .button(self.text("Reload configuration", "重新载入配置"))
+                    .clicked()
+                {
+                    let result = Profile::load(&self.path).map(|profile| {
+                        let running = self.engine.take().is_some();
+                        self.profile = Some(profile);
+                        self.audio_draft = None;
+                        self.layout = None;
+                        if running {
+                            self.toggle(ui.ctx());
+                        }
+                    });
+                    self.set_status(result);
+                }
+                ui.add(egui::Label::new(self.path.display().to_string()).truncate());
+            });
         });
     }
 
     fn language(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label(self.text("Language", "语言"));
-            let before = self.chinese;
-            ui.selectable_value(&mut self.chinese, false, "English");
-            ui.selectable_value(&mut self.chinese, true, "简体中文");
-            if before != self.chinese && self.path.is_file() {
-                let selection = if self.chinese { "zh-CN" } else { "en" };
+            let before = self.language;
+            let system = self.text("System", "跟随系统");
+            ui.selectable_value(&mut self.language, Language::System, system);
+            ui.selectable_value(&mut self.language, Language::English, "English");
+            ui.selectable_value(&mut self.language, Language::Chinese, "简体中文");
+            if before != self.language {
+                self.chinese = self.language.chinese();
+                if let Some(tray) = &self.tray {
+                    tray.set_language(self.chinese);
+                }
                 self.set_status(
-                    fs::write(self.path.with_extension("desktop-language"), selection)
-                        .map_err(Into::into),
+                    fs::write(
+                        self.path.with_extension("desktop-language"),
+                        self.language.code(),
+                    )
+                    .map_err(Into::into),
                 );
             }
         });
@@ -722,14 +856,9 @@ impl Desktop {
 
     fn audio(&mut self, ui: &mut egui::Ui) {
         if self.audio_devices.is_none() {
-            let devices = std::env::current_exe()
+            let devices = Engine::window_process("audio-devices")
                 .ok()
-                .and_then(|exe| {
-                    std::process::Command::new(exe)
-                        .arg("audio-devices")
-                        .output()
-                        .ok()
-                })
+                .and_then(|mut child| child.output().ok())
                 .filter(|result| result.status.success())
                 .and_then(|result| serde_json::from_slice(&result.stdout).ok());
             self.audio_devices = Some(devices.unwrap_or_default());
@@ -748,11 +877,31 @@ impl Desktop {
         };
         let zh = self.chinese;
         let mut save = false;
+        let mut preset = None;
         card().show(ui, |ui| {
-            ui.heading(if zh {
-                "声音与麦克风"
-            } else {
-                "Sound and microphone"
+            ui.horizontal(|ui| {
+                ui.heading(if zh {
+                    "声音与麦克风"
+                } else {
+                    "Sound and microphone"
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button(if zh { "高级" } else { "Advanced" }).clicked() {
+                        self.audio_advanced = true;
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                for (action, en, chinese) in [
+                    (AudioPreset::Listen, "Listen", "收听"),
+                    (AudioPreset::Share, "Share system sound", "发送系统声音"),
+                    (AudioPreset::Off, "Turn sound off", "关闭音频"),
+                ] {
+                    if ui.button(if zh { chinese } else { en }).clicked() {
+                        preset = Some(action);
+                    }
+                }
             });
             ui.add_space(12.0);
             egui::Grid::new("audio routes")
@@ -805,16 +954,36 @@ impl Desktop {
                         ui.end_row();
                     }
                     ui.label(if zh { "发送到" } else { "Send to" });
-                    ui.add(egui::TextEdit::singleline(&mut audio.target).desired_width(230.0));
-                    ui.end_row();
-                    ui.label(if zh { "编码" } else { "Codec" });
-                    egui::ComboBox::from_id_salt("codec")
-                        .selected_text(["Auto", "Opus", "PCM"][codec])
+                    let default = if profile.mode == Mode::Hub {
+                        if zh {
+                            "所有已连接设备"
+                        } else {
+                            "All connected devices"
+                        }
+                    } else if zh {
+                        "配对设备"
+                    } else {
+                        "Paired device"
+                    };
+                    egui::ComboBox::from_id_salt("audio target")
+                        .width(230.0)
+                        .selected_text(if audio.target.is_empty() {
+                            default
+                        } else {
+                            &audio.target
+                        })
                         .show_ui(ui, |ui| {
-                            for (index, codec_name) in
-                                ["Auto", "Opus", "PCM"].into_iter().enumerate()
+                            ui.selectable_value(&mut audio.target, String::new(), default);
+                            for device in profile
+                                .screens
+                                .iter()
+                                .filter(|device| device.name != profile.name)
                             {
-                                ui.selectable_value(&mut codec, index, codec_name);
+                                ui.selectable_value(
+                                    &mut audio.target,
+                                    device.name.clone(),
+                                    &device.name,
+                                );
                             }
                         });
                     ui.end_row();
@@ -823,10 +992,47 @@ impl Desktop {
                 save = true;
             }
         });
+        if self.audio_advanced {
+            egui::Window::new(if zh {
+                "高级音频设置"
+            } else {
+                "Advanced audio settings"
+            })
+            .collapsible(false)
+            .open(&mut self.audio_advanced)
+            .show(ui.ctx(), |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(if zh { "编码" } else { "Codec" });
+                    egui::ComboBox::from_id_salt("codec")
+                        .selected_text(["Auto", "Opus", "PCM"][codec])
+                        .show_ui(ui, |ui| {
+                            for (index, name) in ["Auto", "Opus", "PCM"].into_iter().enumerate() {
+                                ui.selectable_value(&mut codec, index, name);
+                            }
+                        });
+                });
+                ui.horizontal(|ui| {
+                    ui.label(if zh {
+                        "接收缓冲"
+                    } else {
+                        "Playback buffer"
+                    });
+                    ui.add(egui::Slider::new(&mut audio.buffer_ms, 10..=200).suffix(" ms"));
+                });
+                save |= primary(ui, if zh { "保存" } else { "Save" }).clicked();
+            });
+        }
         audio.codec = [AudioCodec::Auto, AudioCodec::Opus, AudioCodec::Pcm][codec];
+        if let Some(preset) = preset {
+            preset.apply(&mut audio);
+            save = true;
+        }
         self.audio_draft = Some(audio.clone());
         if save {
-            self.edit_profile(ui.ctx(), |profile| profile.audio = audio);
+            self.edit_profile(ui.ctx(), |profile| {
+                audio.gains.clone_from(&profile.audio.gains);
+                profile.audio = audio;
+            });
         }
         self.volume(ui);
     }
@@ -975,10 +1181,11 @@ impl eframe::App for Desktop {
         }
         while let Ok(action) = self.tray_events.try_recv() {
             match action {
-                Action::Open => {
-                    context.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    context.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    context.send_viewport_cmd(egui::ViewportCommand::Focus);
+                Action::Open => Self::reveal(context),
+                Action::AddDevice => {
+                    Self::reveal(context);
+                    self.page = Page::Workspace;
+                    self.invite = self.profile.is_some();
                 }
                 Action::Toggle => self.toggle(context),
                 Action::Local => {
@@ -1001,9 +1208,20 @@ impl eframe::App for Desktop {
                 }
             }
         }
+        if context.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Q)) {
+            self.quitting = true;
+            context.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if self.profile.is_some()
+            && context
+                .input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma))
+        {
+            self.page = Page::Settings;
+        }
         if context.input(|input| input.viewport().close_requested())
             && self.tray.is_some()
             && self.tray_ready
+            && (cfg!(target_os = "macos") || self.close_to_tray)
             && !self.quitting
         {
             context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -1072,6 +1290,7 @@ impl eframe::App for Desktop {
                 }
             });
         self.layout_editor(ui.ctx());
+        self.invitation_window(ui.ctx());
         if let Some(mut advanced) = self.advanced.take() {
             let (keep, save) = advanced.show(ui.ctx(), self.chinese);
             if save {
@@ -1086,6 +1305,19 @@ impl eframe::App for Desktop {
             self.media_picker = Some(picker);
         }
     }
+}
+
+fn saved_switch(path: &Path, setting: &str, default: bool) -> bool {
+    fs::read_to_string(path.with_extension(setting))
+        .map_or(default, |value| value.trim() == "enabled")
+}
+
+fn write_switch(path: &Path, setting: &str, enabled: bool) -> Result<()> {
+    fs::write(
+        path.with_extension(setting),
+        if enabled { "enabled\n" } else { "disabled\n" },
+    )?;
+    Ok(())
 }
 
 fn audio_route(
@@ -1121,7 +1353,7 @@ fn audio_route(
             {
                 route.clear();
             }
-            let create = |id: Option<&str>| {
+            let create = |id: Option<&str>, loopback| {
                 let mut args = vec![
                     "@self".into(),
                     if capture {
@@ -1131,7 +1363,7 @@ fn audio_route(
                     }
                     .into(),
                 ];
-                if index == 0 && !cfg!(target_os = "macos") {
+                if loopback {
                     args.push("--loopback".into());
                 }
                 if let Some(id) = id {
@@ -1140,24 +1372,40 @@ fn audio_route(
                 args
             };
             if !matches!(index, 3)
-                && !(index == 0 && cfg!(target_os = "macos"))
                 && ui
                     .selectable_label(false, if zh { "系统默认" } else { "System default" })
                     .clicked()
             {
-                *route = create(None);
+                *route = create(None, index == 0);
             }
-            let kind = if (capture && index != 0) || (index == 0 && cfg!(target_os = "macos")) {
+            let kind = if capture && index != 0 {
                 "capture"
             } else {
                 "playback"
             };
-            for device in devices.iter().filter(|device| device.kind == kind) {
+            for device in devices.iter().filter(|device| {
+                device.kind == kind
+                    || (cfg!(target_os = "macos") && index == 0 && virtual_device(device))
+            }) {
                 if ui.selectable_label(false, &device.name).clicked() {
-                    *route = create(Some(&device.id));
+                    *route = create(Some(&device.id), index == 0 && device.kind == "playback");
                 }
             }
         });
+}
+
+fn virtual_device(device: &AudioDevice) -> bool {
+    let name = device.name.to_ascii_lowercase();
+    [
+        "blackhole",
+        "vb-audio",
+        "cable input",
+        "cable output",
+        "superflow virtual",
+        "loopback audio",
+    ]
+    .iter()
+    .any(|hint| name.contains(hint))
 }
 
 fn primary(ui: &mut egui::Ui, title: &str) -> egui::Response {

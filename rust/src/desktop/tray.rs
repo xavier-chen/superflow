@@ -7,12 +7,32 @@ pub enum Action {
     Toggle,
     Local,
     StopScreen,
+    AddDevice,
     Quit,
     #[cfg(target_os = "linux")]
     Available(bool),
 }
 
 type Dispatch = Arc<dyn Fn(Action) + Send + Sync>;
+
+const ACTIONS: [(Action, &str, &str, &str); 6] = [
+    (Action::Open, "open", "Open SuperFlow", "打开 SuperFlow"),
+    (
+        Action::Toggle,
+        "toggle",
+        "Start or pause sharing",
+        "开始或暂停共享",
+    ),
+    (Action::Local, "local", "Return to this device", "返回本机"),
+    (
+        Action::StopScreen,
+        "stop-screen",
+        "Stop screen share",
+        "停止画面共享",
+    ),
+    (Action::AddDevice, "add-device", "Add device", "添加设备"),
+    (Action::Quit, "quit", "Quit", "退出"),
+];
 
 pub fn icon() -> Result<Vec<u8>> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(include_bytes!(
@@ -47,8 +67,8 @@ pub fn icon() -> Result<Vec<u8>> {
 
 #[cfg(target_os = "linux")]
 pub struct Tray {
-    _handle: ksni::Handle<Item>,
-    _runtime: tokio::runtime::Runtime,
+    handle: ksni::Handle<Item>,
+    runtime: tokio::runtime::Runtime,
 }
 
 #[cfg(target_os = "linux")]
@@ -71,10 +91,14 @@ impl Tray {
             .assume_sni_available(true)
             .spawn(),
         )?;
-        Ok(Self {
-            _handle: handle,
-            _runtime: runtime,
-        })
+        Ok(Self { handle, runtime })
+    }
+
+    pub fn set_language(&self, chinese: bool) {
+        let handle = self.handle.clone();
+        self.runtime.spawn(async move {
+            handle.update(|tray| tray.chinese = chinese).await;
+        });
     }
 }
 
@@ -111,16 +135,9 @@ impl ksni::Tray for Item {
         true
     }
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
-        const ACTIONS: [(Action, &str, &str); 5] = [
-            (Action::Open, "Open SuperFlow", "打开 SuperFlow"),
-            (Action::Toggle, "Start or pause sharing", "开始或暂停共享"),
-            (Action::Local, "Return to this device", "返回本机"),
-            (Action::StopScreen, "Stop screen share", "停止画面共享"),
-            (Action::Quit, "Quit", "退出"),
-        ];
         ACTIONS
             .into_iter()
-            .map(|(action, en, zh)| {
+            .map(|(action, _, en, zh)| {
                 ksni::menu::StandardItem {
                     label: if self.chinese { zh } else { en }.into(),
                     activate: Box::new(move |state: &mut Self| (state.dispatch)(action)),
@@ -135,6 +152,7 @@ impl ksni::Tray for Item {
 #[cfg(not(target_os = "linux"))]
 pub struct Tray {
     _native: tray_icon::TrayIcon,
+    items: Vec<tray_icon::menu::MenuItem>,
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -145,57 +163,19 @@ impl Tray {
             menu::{Menu, MenuEvent, MenuItem},
         };
         let menu = Menu::new();
-        let open = MenuItem::with_id(
-            "open",
-            if chinese {
-                "打开 SuperFlow"
-            } else {
-                "Open SuperFlow"
-            },
-            true,
-            None,
-        );
-        let toggle = MenuItem::with_id(
-            "toggle",
-            if chinese {
-                "开始或暂停共享"
-            } else {
-                "Start or pause sharing"
-            },
-            true,
-            None,
-        );
-        let quit = MenuItem::with_id("quit", if chinese { "退出" } else { "Quit" }, true, None);
-        let local = MenuItem::with_id(
-            "local",
-            if chinese {
-                "返回本机"
-            } else {
-                "Return to this device"
-            },
-            true,
-            None,
-        );
-        let stop = MenuItem::with_id(
-            "stop screen",
-            if chinese {
-                "停止画面共享"
-            } else {
-                "Stop screen share"
-            },
-            true,
-            None,
-        );
-        menu.append_items(&[&open, &toggle, &local, &stop, &quit])?;
+        let mut items = Vec::with_capacity(ACTIONS.len());
+        for (_, id, en, zh) in ACTIONS {
+            let item = MenuItem::with_id(id, if chinese { zh } else { en }, true, None);
+            menu.append(&item)?;
+            items.push(item);
+        }
         let menu_action = dispatch.clone();
         MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
-            match event.id.as_ref() {
-                "open" => menu_action(Action::Open),
-                "toggle" => menu_action(Action::Toggle),
-                "local" => menu_action(Action::Local),
-                "stop screen" => menu_action(Action::StopScreen),
-                "quit" => menu_action(Action::Quit),
-                _ => {}
+            if let Some(&(action, _, _, _)) = ACTIONS
+                .iter()
+                .find(|&&(_, id, _, _)| event.id.as_ref() == id)
+            {
+                menu_action(action);
             }
         })));
         TrayIconEvent::set_event_handler(Some(move |event| {
@@ -227,6 +207,15 @@ impl Tray {
             .with_menu_on_left_click(false)
             .with_menu(Box::new(menu))
             .build()?;
-        Ok(Self { _native: native })
+        Ok(Self {
+            _native: native,
+            items,
+        })
+    }
+
+    pub fn set_language(&self, chinese: bool) {
+        for (item, (_, _, en, zh)) in self.items.iter().zip(ACTIONS) {
+            item.set_text(if chinese { zh } else { en });
+        }
     }
 }

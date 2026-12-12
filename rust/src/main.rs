@@ -175,7 +175,7 @@ fn run() -> Result<()> {
         return Ok(());
     }
     let Some(args) = args()? else { return Ok(()) };
-    let mut profile = config::Profile::load(&args.config)?;
+    let mut profile = settings::load_compatible(&args.config)?;
     ensure!(
         profile.mode == config::Mode::Hub || !profile.server.is_empty(),
         "pair this device before starting SuperFlow"
