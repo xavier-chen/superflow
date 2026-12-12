@@ -1,6 +1,8 @@
 mod audio;
 mod clipboard;
 mod config;
+#[cfg(feature = "desktop")]
+mod desktop;
 mod discovery;
 mod input;
 #[cfg(target_os = "linux")]
@@ -31,6 +33,7 @@ struct Args {
     probe: bool,
     no_input: bool,
     no_clipboard: bool,
+    parent_watch: bool,
 }
 
 fn args() -> Result<Option<Args>> {
@@ -40,6 +43,7 @@ fn args() -> Result<Option<Args>> {
     let mut probe = false;
     let mut no_input = false;
     let mut no_clipboard = false;
+    let mut parent_watch = false;
     let mut arguments = env::args_os().skip(1).peekable();
     if arguments.peek().is_some_and(|arg| arg == "run") {
         arguments.next();
@@ -64,6 +68,7 @@ fn args() -> Result<Option<Args>> {
             Some("--probe") => probe = true,
             Some("--no-input") => no_input = true,
             Some("--no-clipboard") => no_clipboard = true,
+            Some("--parent-watch") => parent_watch = true,
             Some("--help" | "-h") => {
                 println!(
                     "SuperFlow Rust preview\n\
@@ -98,6 +103,7 @@ fn args() -> Result<Option<Args>> {
         probe,
         no_input,
         no_clipboard,
+        parent_watch,
     }))
 }
 
@@ -160,6 +166,10 @@ async fn wait_for_signal() {
 }
 
 fn run() -> Result<()> {
+    #[cfg(feature = "desktop")]
+    if desktop::cli()? {
+        return Ok(());
+    }
     if settings::cli()? || audio_command()? || windowshare::cli()? {
         return Ok(());
     }
@@ -194,6 +204,35 @@ fn run() -> Result<()> {
         .enable_all()
         .build()?;
     let (stop, shutdown) = watch::channel(false);
+    if args.parent_watch {
+        let stop = stop.clone();
+        let input = input.clone();
+        std::thread::Builder::new()
+            .name("superflow-parent".into())
+            .spawn(move || {
+                use std::io::{BufRead, BufReader, Read};
+                #[derive(serde::Deserialize)]
+                struct FocusRequest {
+                    focus: String,
+                }
+                let mut input_pipe = BufReader::new(std::io::stdin().lock());
+                loop {
+                    let mut request = Vec::new();
+                    let mut frame = (&mut input_pipe).take(1024);
+                    match frame.read_until(b'\n', &mut request) {
+                        Ok(1..=1023) => {}
+                        _ => break,
+                    }
+                    if let Ok(request) = serde_json::from_slice::<FocusRequest>(&request) {
+                        input
+                            .lock()
+                            .expect("input state")
+                            .focus_desktop(&request.focus);
+                    }
+                }
+                stop.send_replace(true);
+            })?;
+    }
     let input_enabled = profile.input;
     let (clipboard, clipboard_thread) = if profile.clipboard && !args.probe {
         let (bridge, thread) = clipboard::Bridge::start(shutdown.clone())?;

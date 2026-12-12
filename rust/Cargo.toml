@@ -4,16 +4,21 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[features]
+desktop = ["dep:eframe", "dep:png", "dep:sys-locale", "dep:ksni", "dep:tray-icon"]
+
 [dependencies]
 anyhow = "1"
 arboard = { version = "3.6", default-features = false, features = ["wayland-data-control"] }
 base64 = "0.22"
 bytes = "1"
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"], optional = true }
 getrandom = "0.4"
 hex = "0.4"
 hostname = "0.4"
 if-addrs = "0.15"
 oxideav-h264 = "0.2"
+png = { version = "0.18", optional = true }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rcgen = "0.14"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
@@ -25,6 +30,7 @@ sha2 = "0.10"
 socket2 = { version = "0.6", features = ["all"] }
 softbuffer = { version = "0.4", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
 subtle = "2"
+sys-locale = { version = "0.3", optional = true }
 tempfile = "3.27"
 time = "0.3"
 tokio = { version = "1", features = ["macros", "net", "process", "rt-multi-thread", "signal", "sync", "time", "io-util"] }
@@ -39,11 +45,14 @@ objc2 = "0.6"
 objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGDataProvider", "CGImage", "libc"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSError", "NSString"] }
 objc2-screen-capture-kit = { version = "0.3", default-features = false, features = ["std", "block2", "libc", "objc2-core-foundation", "objc2-core-graphics", "SCScreenshotManager", "SCShareableContent", "SCStream"] }
+tray-icon = { version = "0.27", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 cpal = { version = "0.18.2", features = ["pulseaudio"] }
+ksni = { version = "0.3", optional = true }
 x11rb = { version = "0.13", features = ["composite", "image", "xfixes", "xinput", "xtest"] }
 
 [target.'cfg(windows)'.dependencies]
 cpal = "0.18.2"
+tray-icon = { version = "0.27", optional = true }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }

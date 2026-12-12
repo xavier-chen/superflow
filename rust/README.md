@@ -11,6 +11,19 @@ On macOS 14 or later, the Rust preview can send a window or display using
 ScreenCaptureKit. The macOS sender supports viewing and requires Screen &
 System Audio Recording permission for the application.
 
+## Desktop preview
+
+```sh
+cargo build --locked --release --features desktop --manifest-path rust/Cargo.toml
+rust/target/release/superflow-rust ui
+```
+
+The desktop preview can create or join a workspace, manage devices and audio
+routes, and switch between English and Simplified Chinese. Closing the
+workspace window keeps sharing active when a tray is available. Use the
+tray menu to reopen it or quit. The desktop build also supports the existing
+headless commands for testing and background nodes.
+
 ## Create a workspace
 
 ```sh
@@ -131,6 +144,10 @@ that the Go viewer can decode a Rust H.264 capture of a selected window at
 the requested size, control the focused window, and release keys when the
 stream closes. The test also checks that the native Rust viewer displays a
 frame from a Go sender.
+
+Set `SUPERFLOW_RUST_DESKTOP_X11=1` with the desktop build, Xvfb, and a separate
+D-Bus session to verify that the workspace hides on close and reopens only
+from its tray icon.
 
 Set `SUPERFLOW_RUST_DISCOVERY=1` in a test environment with an isolated
 multicast-capable network to test discovery with the Go build.

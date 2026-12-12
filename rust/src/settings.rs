@@ -15,7 +15,7 @@ use std::{
 };
 use time::{Duration, OffsetDateTime};
 
-const DEFAULT_LISTEN: &str = ":42800";
+pub const DEFAULT_LISTEN: &str = ":42800";
 const CODE_PREFIX: &str = "SF2-";
 const INVITATION_PREFIX: &str = "superflow://connect/";
 
@@ -86,7 +86,7 @@ pub fn default_path() -> Result<PathBuf> {
     Ok(dir.join("SuperFlow").join("v2.json"))
 }
 
-fn new_profile(mode: Mode, name: String, listen: String) -> Result<Profile> {
+pub fn new_profile(mode: Mode, name: String, listen: String) -> Result<Profile> {
     let mut identity = [0; 16];
     let mut secret = [0; 32];
     getrandom::fill(&mut identity)
@@ -132,7 +132,7 @@ fn new_profile(mode: Mode, name: String, listen: String) -> Result<Profile> {
     Ok(profile)
 }
 
-fn save_new(path: &Path, profile: &Profile) -> Result<()> {
+pub fn save_new(path: &Path, profile: &Profile) -> Result<()> {
     save(path, profile, false)
 }
 
@@ -211,6 +211,60 @@ fn apply_pair(profile: &mut Profile, code: &str, addresses: Vec<String>) -> Resu
     profile.secret = URL_SAFE_NO_PAD.encode(&material[..32]);
     profile.pin = hex::encode(&material[32..]);
     profile.validate()
+}
+
+pub fn pair_invitation(profile: &mut Profile, value: &str, server: Option<String>) -> Result<()> {
+    let invitation = Invitation::parse(value)?;
+    let mut addresses = invitation.addresses;
+    if let Some(server) = server {
+        addresses.retain(|address| *address != server);
+        addresses.insert(0, server);
+        addresses.truncate(16);
+    }
+    let hub = Screen {
+        name: invitation.name,
+        x: -1,
+        y: 0,
+    };
+    profile.screens.push(hub);
+    apply_pair(profile, &invitation.code, addresses)
+}
+
+pub fn invitation_for(profile: &Profile, mut addresses: Vec<String>) -> Result<String> {
+    let code = pairing_code(profile)?;
+    if addresses.is_empty() {
+        let (host, port) = profile
+            .listen
+            .rsplit_once(':')
+            .context("invalid listen address")?;
+        if host.is_empty() || matches!(host, "0.0.0.0" | "[::]") {
+            addresses.extend(
+                crate::discovery::interfaces()
+                    .into_iter()
+                    .take(16)
+                    .map(|ip| format!("{ip}:{port}")),
+            );
+        } else {
+            addresses.push(profile.listen.clone());
+        }
+    }
+    let invitation = Invitation {
+        name: profile.name.clone(),
+        id: profile.id.clone(),
+        addresses,
+        code,
+    };
+    invitation.encode()
+}
+
+#[cfg(feature = "desktop")]
+pub fn replace(path: &Path, profile: &Profile) -> Result<()> {
+    let existing = Profile::load(path)?;
+    ensure!(
+        existing.id == profile.id,
+        "the configured identity changed; reload it"
+    );
+    save(path, profile, true)
 }
 
 #[derive(Default)]
@@ -305,20 +359,7 @@ pub fn cli() -> Result<bool> {
                 BufReader::new(io::stdin().lock().take(8193)).read_line(&mut secret)?;
                 ensure!(secret.len() <= 8192, "pairing input is too long");
                 if secret.trim().starts_with(INVITATION_PREFIX) {
-                    let invitation = Invitation::parse(secret.trim())?;
-                    let mut addresses = invitation.addresses;
-                    if let Some(server) = options.server {
-                        addresses.retain(|address| *address != server);
-                        addresses.insert(0, server);
-                        addresses.truncate(16);
-                    }
-                    let hub = Screen {
-                        name: invitation.name,
-                        x: -1,
-                        y: 0,
-                    };
-                    profile.screens.push(hub);
-                    apply_pair(&mut profile, &invitation.code, addresses)?;
+                    pair_invitation(&mut profile, secret.trim(), options.server)?;
                 } else {
                     let server = options
                         .server
@@ -341,31 +382,7 @@ pub fn cli() -> Result<bool> {
         "code" => println!("{}", pairing_code(&Profile::load(&path)?)?),
         "invitation" => {
             let profile = Profile::load(&path)?;
-            let code = pairing_code(&profile)?;
-            let mut addresses = options.addresses;
-            if addresses.is_empty() {
-                let (host, port) = profile
-                    .listen
-                    .rsplit_once(':')
-                    .context("invalid listen address")?;
-                if host.is_empty() || matches!(host, "0.0.0.0" | "[::]") {
-                    addresses.extend(
-                        crate::discovery::interfaces()
-                            .into_iter()
-                            .take(16)
-                            .map(|ip| format!("{ip}:{port}")),
-                    );
-                } else {
-                    addresses.push(profile.listen.clone());
-                }
-            }
-            let invitation = Invitation {
-                name: profile.name,
-                id: profile.id,
-                addresses,
-                code,
-            };
-            println!("{}", invitation.encode()?);
+            println!("{}", invitation_for(&profile, options.addresses)?);
         }
         "doctor" => {
             let profile = Profile::load(&path)?;

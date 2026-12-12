@@ -161,6 +161,27 @@ impl Input {
         self.outgoing.is_some()
     }
 
+    pub fn focus_desktop(&mut self, peer: &str) -> bool {
+        if peer == self.local {
+            self.return_local(None);
+            return true;
+        }
+        if !self.peers.contains_key(peer)
+            || self.incoming.is_some()
+            || self.pending.is_some()
+            || !self.keys.is_empty()
+            || !self.buttons.is_empty()
+            || self
+                .outgoing
+                .as_ref()
+                .is_some_and(|focus| focus.peer == peer)
+        {
+            return false;
+        }
+        self.begin_handoff(peer.to_owned(), 0.5, 0.5);
+        self.pending.is_some()
+    }
+
     #[cfg(target_os = "linux")]
     pub fn reject_native_handoff(&mut self) {
         self.return_local(None);
