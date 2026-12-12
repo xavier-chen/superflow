@@ -1,4 +1,5 @@
 mod engine;
+mod install;
 mod tray;
 
 use crate::{
@@ -33,6 +34,9 @@ const ACCENT: Color32 = Color32::from_rgb(34, 93, 91);
 const LIVE: Color32 = Color32::from_rgb(41, 124, 100);
 
 pub fn cli() -> Result<bool> {
+    if install::cli()? {
+        return Ok(true);
+    }
     let mut args = env::args_os().skip(1);
     match args.next() {
         Some(command) if command != "ui" => return Ok(false),
@@ -548,6 +552,33 @@ impl Desktop {
             }
             ui.add_space(17.0);
             self.language(ui);
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .button(self.text("Install for this user", "安装到当前用户"))
+                    .clicked()
+                {
+                    match install::install(&self.path) {
+                        Ok(_) => {
+                            self.status = Some((
+                                false,
+                                self.text("SuperFlow installed", "已安装 SuperFlow").into(),
+                            ))
+                        }
+                        Err(error) => self.status = Some((true, error.to_string())),
+                    }
+                }
+                let mut auto = install::autostart_enabled().unwrap_or(false);
+                if ui
+                    .checkbox(
+                        &mut auto,
+                        self.text("Start sharing at sign-in", "登录后在后台共享"),
+                    )
+                    .changed()
+                {
+                    self.set_status(install::set_autostart(&self.path, auto));
+                }
+            });
         });
     }
 

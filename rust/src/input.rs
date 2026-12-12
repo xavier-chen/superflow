@@ -63,6 +63,8 @@ pub struct Input {
     cooldown: Instant,
     keys: BTreeSet<u16>,
     buttons: BTreeSet<u8>,
+    shortcut: Option<u16>,
+    shortcut_target: Option<String>,
     actions: VecDeque<NativeAction>,
     diagnostics: bool,
 }
@@ -80,6 +82,8 @@ impl Input {
             cooldown: Instant::now(),
             keys: BTreeSet::new(),
             buttons: BTreeSet::new(),
+            shortcut: None,
+            shortcut_target: None,
             actions: VecDeque::new(),
             diagnostics,
         }
@@ -105,6 +109,9 @@ impl Input {
 
     pub fn disconnect(&mut self, peer: &str) {
         self.peers.remove(peer);
+        if self.shortcut_target.as_deref() == Some(peer) {
+            self.shortcut_target = None;
+        }
         if self.pending.as_ref().is_some_and(|h| h.focus.peer == peer) {
             self.pending = None;
         }
@@ -180,6 +187,15 @@ impl Input {
         }
         self.begin_handoff(peer.to_owned(), 0.5, 0.5);
         self.pending.is_some()
+    }
+
+    fn focus_after_release(&mut self) {
+        if self.keys.is_empty()
+            && self.buttons.is_empty()
+            && let Some(target) = self.shortcut_target.take()
+        {
+            self.focus_desktop(&target);
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -262,25 +278,39 @@ impl Input {
     pub fn local_event(&mut self, mut event: Event, dx: f64, dy: f64) -> bool {
         match event.kind {
             Kind::Key => {
-                if event.down {
-                    self.keys.insert(event.key);
+                let fresh_press = if event.down {
+                    self.keys.insert(event.key)
                 } else {
                     self.keys.remove(&event.key);
-                }
+                    false
+                };
                 let ctrl = self.keys.contains(&224) || self.keys.contains(&228);
                 let alt = self.keys.contains(&226) || self.keys.contains(&230);
-                if event.key == 41 && ctrl && alt && (self.is_remote() || self.pending.is_some()) {
-                    if event.down {
+                if self.shortcut == Some(event.key) && !event.down {
+                    self.shortcut = None;
+                    self.focus_after_release();
+                    return true;
+                }
+                if event.down && ctrl && alt && matches!(event.key, 41 | 69) {
+                    self.shortcut = Some(event.key);
+                    if fresh_press
+                        && (event.key == 41 || self.is_remote() || self.pending.is_some())
+                    {
+                        self.shortcut_target = None;
                         self.return_local(Some((0.5, 0.5)));
+                    } else if fresh_press && self.incoming.is_none() {
+                        self.shortcut_target = self.peers.keys().next().cloned();
                     }
                     return true;
                 }
+                self.focus_after_release();
             }
             Kind::Button => {
                 if event.down {
                     self.buttons.insert(event.button);
                 } else {
                     self.buttons.remove(&event.button);
+                    self.focus_after_release();
                 }
             }
             Kind::Move => {
@@ -577,5 +607,40 @@ mod tests {
         assert!(input.is_remote());
         input.disconnect("Windows");
         assert!(!input.is_remote());
+    }
+
+    #[test]
+    fn keyboard_shortcut_hands_off_after_modifiers_are_released() {
+        let (mut input, mut peer) = linked();
+        let key = |hid, down| Event {
+            key: hid,
+            down,
+            ..Event::new(Kind::Key)
+        };
+        assert!(!input.local_event(key(224, true), 0.0, 0.0));
+        assert!(!input.local_event(key(226, true), 0.0, 0.0));
+        assert!(input.local_event(key(69, true), 0.0, 0.0));
+        assert!(input.local_event(key(69, false), 0.0, 0.0));
+        assert!(peer.try_recv().is_err());
+        assert!(!input.local_event(key(226, false), 0.0, 0.0));
+        assert!(!input.local_event(key(224, false), 0.0, 0.0));
+        let focus = peer.try_recv().unwrap();
+        assert_eq!(focus.kind, Kind::Focus);
+        input.receive(
+            "Linux",
+            Event {
+                epoch: focus.epoch,
+                ..Event::new(Kind::FocusAck)
+            },
+        );
+        assert!(input.is_remote());
+        assert!(input.local_event(key(224, true), 0.0, 0.0));
+        assert!(input.local_event(key(226, true), 0.0, 0.0));
+        assert!(input.local_event(key(69, true), 0.0, 0.0));
+        assert!(input.local_event(key(69, false), 0.0, 0.0));
+        assert!(!input.is_remote());
+        assert_eq!(peer.try_recv().unwrap().key, 224);
+        assert_eq!(peer.try_recv().unwrap().key, 226);
+        assert_eq!(peer.try_recv().unwrap().kind, Kind::Blur);
     }
 }

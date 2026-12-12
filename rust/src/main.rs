@@ -234,6 +234,11 @@ fn run() -> Result<()> {
             })?;
     }
     let input_enabled = profile.input;
+    #[cfg(target_os = "linux")]
+    let native_options = (
+        profile.input_devices.clone(),
+        (profile.screen_width, profile.screen_height),
+    );
     let (clipboard, clipboard_thread) = if profile.clipboard && !args.probe {
         let (bridge, thread) = clipboard::Bridge::start(shutdown.clone())?;
         (Some(bridge), Some(thread))
@@ -307,7 +312,11 @@ fn run() -> Result<()> {
         });
         Ok(())
     } else {
-        run_native(input, shutdown, args.diagnostics, ready)
+        #[cfg(target_os = "linux")]
+        let result = linux::run(input, shutdown, args.diagnostics, ready, native_options);
+        #[cfg(not(target_os = "linux"))]
+        let result = run_native(input, shutdown, args.diagnostics, ready);
+        result
     };
     stop.send_replace(true);
     signals.abort();
@@ -328,16 +337,6 @@ fn run_native(
     ready: oneshot::Sender<()>,
 ) -> Result<()> {
     macos::run(input, stop, diagnostics, ready)
-}
-
-#[cfg(target_os = "linux")]
-fn run_native(
-    input: input::Shared,
-    stop: watch::Receiver<bool>,
-    diagnostics: bool,
-    ready: oneshot::Sender<()>,
-) -> Result<()> {
-    linux::run(input, stop, diagnostics, ready)
 }
 
 #[cfg(windows)]

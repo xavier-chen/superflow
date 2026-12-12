@@ -24,6 +24,11 @@ workspace window keeps sharing active when a tray is available. Use the
 tray menu to reopen it or quit. The desktop build also supports the existing
 headless commands for testing and background nodes.
 
+Use `superflow-rust install` to register the preview for the current user.
+On macOS, run it from a packaged `SuperFlow Rust Preview.app`. Use
+`superflow-rust autostart enable` or `autostart disable` to control background
+sharing at sign-in. The preview has its own application and startup entries.
+
 ## Create a workspace
 
 ```sh
@@ -71,6 +76,12 @@ session, passing `"$HOME/.config/SuperFlow/v2.json"` to `--config`. Stop the Go
 instance on that computer first. The backend uses XInput 2.1 for capture,
 XTEST for injection, and XFixes for cursor visibility. Ctrl+Alt+Esc releases
 the capture if an outbound handoff is active.
+
+On Wayland, set `input_devices` to the readable keyboard and mouse paths
+under `/dev/input/by-id` and grant the user access to `/dev/uinput`.
+Set `screen_width` and `screen_height` when an XWayland display is unavailable.
+Use Ctrl+Alt+F12 to switch to the first available peer and Ctrl+Alt+Esc to
+return. Capture starts with the configured physical devices.
 
 ## Run on Windows
 

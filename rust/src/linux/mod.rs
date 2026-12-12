@@ -1,4 +1,5 @@
 pub(crate) mod keymap;
+mod wayland;
 
 use crate::{
     input::{NativeAction, Shared, log_shift},
@@ -7,7 +8,9 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use std::{
     collections::BTreeSet,
-    env, thread,
+    env,
+    path::PathBuf,
+    thread,
     time::{Duration, Instant},
 };
 use tokio::sync::{oneshot, watch};
@@ -402,7 +405,11 @@ pub fn run(
     stop: watch::Receiver<bool>,
     diagnostics: bool,
     ready: oneshot::Sender<()>,
+    (devices, size): (Vec<PathBuf>, (i32, i32)),
 ) -> Result<()> {
+    if env::var_os("WAYLAND_DISPLAY").is_some() || env::var_os("DISPLAY").is_none() {
+        return wayland::run(input, stop, diagnostics, ready, &devices, size);
+    }
     let mut native = X11::open(diagnostics)?;
     let _ = ready.send(());
     let result = (|| {

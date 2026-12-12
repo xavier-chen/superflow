@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 
 [features]
-desktop = ["dep:eframe", "dep:png", "dep:sys-locale", "dep:ksni", "dep:tray-icon"]
+desktop = ["dep:eframe", "dep:png", "dep:sys-locale", "dep:ksni", "dep:tray-icon", "dep:windows"]
 
 [dependencies]
 anyhow = "1"
@@ -49,10 +49,12 @@ tray-icon = { version = "0.27", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 cpal = { version = "0.18.2", features = ["pulseaudio"] }
+evdev = "0.13"
 ksni = { version = "0.3", optional = true }
 x11rb = { version = "0.13", features = ["composite", "image", "xfixes", "xinput", "xtest"] }
 
 [target.'cfg(windows)'.dependencies]
 cpal = "0.18.2"
 tray-icon = { version = "0.27", optional = true }
+windows = { version = "0.62", features = ["Win32_System_Com", "Win32_UI_Shell"], optional = true }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }

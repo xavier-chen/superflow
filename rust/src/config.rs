@@ -81,6 +81,12 @@ pub struct Profile {
     #[serde(default, rename = "private_key_pem")]
     pub private_key: String,
     pub input: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input_devices: Vec<PathBuf>,
+    #[serde(default)]
+    pub screen_width: i32,
+    #[serde(default)]
+    pub screen_height: i32,
     #[serde(default)]
     pub clipboard: bool,
     #[serde(default)]
