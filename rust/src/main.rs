@@ -1,3 +1,8 @@
+#![cfg_attr(
+    all(windows, feature = "desktop", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
+
 mod audio;
 mod clipboard;
 mod config;
@@ -70,10 +75,13 @@ fn args() -> Result<Option<Args>> {
             Some("--no-input") => no_input = true,
             Some("--no-clipboard") => no_clipboard = true,
             Some("--parent-watch") => parent_watch = true,
-            Some("--help" | "-h") => {
+            Some("help" | "--help" | "-h") => {
                 println!(
                     "SuperFlow Rust preview\n\
-                    superflow-rust run [--config PATH] [--peer NAME] [--diagnostics]\n\
+                    superflow-rust run [--config PATH] [--peer NAME] [--no-input] [--no-clipboard]\n\
+                    superflow-rust ui [--config PATH] [--background]\n\
+                    superflow-rust install [--config PATH]\n\
+                    superflow-rust autostart [enable|disable] [--config PATH]\n\
                     superflow-rust init [--config PATH] [--name NAME] [--listen HOST:PORT]\n\
                     superflow-rust pair [--config PATH] [--name NAME] [--server HOST:PORT]\n\
                     superflow-rust invitation [--config PATH] [--address HOST:PORT]\n\
@@ -189,6 +197,18 @@ fn run() -> Result<()> {
         eprintln!(
             "input unavailable: Allow SuperFlow in Accessibility and Input Monitoring, then restart sharing."
         );
+    }
+    #[cfg(target_os = "linux")]
+    if profile.input
+        && !args.probe
+        && args.parent_watch
+        && let Err(error) = linux::input_status(
+            &profile.input_devices,
+            (profile.screen_width, profile.screen_height),
+        )
+    {
+        profile.input = false;
+        eprintln!("input unavailable: {error:#}");
     }
     if args.probe {
         profile.storage_path = None;
@@ -420,6 +440,19 @@ fn run_native(
 }
 
 fn main() -> std::process::ExitCode {
+    #[cfg(all(windows, feature = "desktop", not(debug_assertions)))]
+    if env::args_os().nth(1).is_some() {
+        use windows_sys::Win32::System::Console::{
+            ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
+        };
+        // GUI launches stay in the tray. CLI launches can still write to
+        // their existing console or to output pipes supplied by the caller.
+        unsafe {
+            if GetStdHandle(STD_OUTPUT_HANDLE).is_null() {
+                AttachConsole(ATTACH_PARENT_PROCESS);
+            }
+        }
+    }
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(err) => {

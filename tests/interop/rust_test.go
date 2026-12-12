@@ -252,6 +252,45 @@ func TestRustPairingCommandsProduceGoProfiles(t *testing.T) {
 	}
 }
 
+func TestRustReusesLegacyProfileIdentity(t *testing.T) {
+	binary := os.Getenv("SUPERFLOW_RUST_BINARY")
+	if binary == "" {
+		t.Skip("set SUPERFLOW_RUST_BINARY to the built Rust preview")
+	}
+	home := t.TempDir()
+	root := filepath.Join(home, ".config")
+	switch runtime.GOOS {
+	case "darwin":
+		root = filepath.Join(home, "Library", "Application Support")
+	case "windows":
+		root = filepath.Join(home, "AppData", "Roaming")
+	}
+	previous := filepath.Join(root, "SoundFlow", "v2.json")
+	current := filepath.Join(root, "SuperFlow", "v2.json")
+	goProfile, err := config.New("hub", "Migrated fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	goProfile.Screens = append(goProfile.Screens, config.Screen{Name: "Other display", X: -2, Y: 3})
+	if err := config.Save(previous, goProfile); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	process := exec.CommandContext(ctx, binary, "doctor")
+	process.Env = append(os.Environ(), "HOME="+home, "XDG_CONFIG_HOME="+root, "APPDATA="+root)
+	if output, err := process.CombinedOutput(); err != nil {
+		t.Fatalf("Rust did not load the legacy profile: %v %s", err, output)
+	}
+	migrated, err := config.Load(current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if migrated.ID != goProfile.ID || migrated.Secret != goProfile.Secret || migrated.Pin != goProfile.Pin || len(migrated.Screens) != 2 || migrated.Screens[1] != goProfile.Screens[1] {
+		t.Fatal("the migration changed the existing identity or screen layout")
+	}
+}
+
 func TestRustDiscoversGoHub(t *testing.T) {
 	binary := os.Getenv("SUPERFLOW_RUST_BINARY")
 	if binary == "" || os.Getenv("SUPERFLOW_RUST_DISCOVERY") != "1" {

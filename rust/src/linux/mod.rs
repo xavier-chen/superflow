@@ -9,6 +9,7 @@ use anyhow::{Context, Result, ensure};
 use std::{
     collections::BTreeSet,
     env,
+    fs::{File, OpenOptions},
     path::PathBuf,
     thread,
     time::{Duration, Instant},
@@ -398,6 +399,38 @@ fn motion_axes(event: &RawMotionEvent) -> (f64, f64) {
         0.0
     };
     (x, y)
+}
+
+pub fn input_status(devices: &[PathBuf], size: (i32, i32)) -> Result<&'static str> {
+    if env::var_os("WAYLAND_DISPLAY").is_some() || env::var_os("DISPLAY").is_none() {
+        ensure!(
+            !devices.is_empty(),
+            "choose a keyboard and mouse in Advanced input settings"
+        );
+        ensure!(
+            (size.0 > 0 && size.1 > 0) || wayland::desktop_size().is_some(),
+            "set the desktop dimensions in Advanced input settings"
+        );
+        for device in devices {
+            File::open(device)
+                .with_context(|| format!("read physical input device {}", device.display()))?;
+        }
+        OpenOptions::new()
+            .write(true)
+            .open("/dev/uinput")
+            .context("allow this user to use /dev/uinput")?;
+        return Ok("Wayland evdev and uinput");
+    }
+    let (connection, _) =
+        RustConnection::connect(None).context("connect to the current X11 session")?;
+    for extension in [b"XInputExtension".as_slice(), b"XFIXES", b"XTEST"] {
+        ensure!(
+            connection.query_extension(extension)?.reply()?.present,
+            "X11 does not support {}",
+            String::from_utf8_lossy(extension)
+        );
+    }
+    Ok("X11")
 }
 
 pub fn run(

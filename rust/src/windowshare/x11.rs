@@ -1,4 +1,4 @@
-use super::{SourceInfo, TargetKind, Viewport, encoder::VideoEncoder};
+use super::{SourceInfo, TargetKind, Viewport, encoder::VideoEncoder, x11_image::SharedCapture};
 use crate::{
     linux::keymap,
     wire::{Event, Kind},
@@ -171,6 +171,7 @@ impl Desktop {
             .context("unsupported X11 visual")?
             .clone();
         Ok(Source {
+            shared: SharedCapture::supported(&self.conn),
             desktop: self,
             target,
             visual,
@@ -191,6 +192,7 @@ pub struct Source {
     pixmap: Option<(Pixmap, u16, u16)>,
     redirected: bool,
     encoder: Option<VideoEncoder>,
+    shared: Option<SharedCapture>,
     keys: BTreeSet<u8>,
     buttons: BTreeSet<u8>,
     _permit: tokio::sync::OwnedSemaphorePermit,
@@ -259,7 +261,15 @@ impl Source {
         } else {
             i16::try_from(bounds.border)?
         };
-        let (image, _) = Image::get(&self.desktop.conn, drawable, border, border, width, height)?;
+        let conn = &self.desktop.conn;
+        let image = self
+            .shared
+            .as_mut()
+            .and_then(|shared| shared.capture(conn, drawable, border, width, height).ok());
+        let image = match image {
+            Some(image) => image,
+            None => Image::get(conn, drawable, border, border, width, height)?.0,
+        };
         if self
             .encoder
             .as_ref()
@@ -465,6 +475,9 @@ impl Drop for Source {
     fn drop(&mut self) {
         self.release();
         self.free_pixmap();
+        if let Some(shared) = &mut self.shared {
+            shared.release(&self.desktop.conn);
+        }
         if self.redirected {
             let _ = self
                 .desktop

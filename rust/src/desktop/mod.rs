@@ -3,6 +3,8 @@ mod engine;
 mod install;
 mod media;
 mod preferences;
+#[cfg(target_os = "linux")]
+mod recovery;
 mod tray;
 
 use crate::{
@@ -78,12 +80,17 @@ pub fn cli() -> Result<bool> {
         .create(true)
         .truncate(false)
         .open(&lock_path)?;
-    desktop_lock.try_lock().map_err(|error| match error {
-        std::fs::TryLockError::WouldBlock => {
-            anyhow!("SuperFlow is already running. Open it from the tray.")
+    match desktop_lock.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            #[cfg(target_os = "linux")]
+            if recovery::Recovery::request(&path) {
+                return Ok(true);
+            }
+            bail!("SuperFlow is already running. Open it from the tray.");
         }
-        std::fs::TryLockError::Error(error) => error.into(),
-    })?;
+        Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+    }
     let profile = match settings::load_compatible(&path) {
         Ok(profile) => Some(profile),
         Err(error)
@@ -195,6 +202,9 @@ struct Desktop {
     tray: Option<Tray>,
     tray_events: Receiver<Action>,
     tray_ready: bool,
+    #[cfg(target_os = "linux")]
+    recovery: recovery::Recovery,
+    hidden: bool,
     background: bool,
     quitting: bool,
     chinese: bool,
@@ -243,12 +253,15 @@ impl Desktop {
         let close_to_tray =
             saved_switch(&path, "desktop-close", legacy.close_to_tray.unwrap_or(true));
         let mut app = Self {
+            #[cfg(target_os = "linux")]
+            recovery: recovery::Recovery::new(&path),
             path,
             profile,
             engine: None,
             tray,
             tray_events,
             tray_ready,
+            hidden: false,
             background,
             quitting: false,
             chinese,
@@ -312,10 +325,27 @@ impl Desktop {
         }
     }
 
-    fn reveal(context: &UiContext) {
+    fn reveal(&mut self, context: &UiContext) {
+        self.hidden = false;
+        #[cfg(target_os = "linux")]
+        self.recovery.stop();
         context.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         context.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         context.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    fn hide(&mut self, context: &UiContext) -> bool {
+        if !self.tray_ready {
+            #[cfg(target_os = "linux")]
+            if self.recovery.start().is_err() {
+                return false;
+            }
+            #[cfg(not(target_os = "linux"))]
+            return false;
+        }
+        self.hidden = true;
+        context.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        true
     }
 
     fn invitation_window(&mut self, context: &UiContext) {
@@ -683,7 +713,12 @@ impl Desktop {
                 ui.painter()
                     .circle_filled(card.right_bottom() - Vec2::splat(8.0), 2.8, LIVE);
             }
-            let can_focus = profile.input && (local || connected);
+            let can_focus = profile.input
+                && (local || connected)
+                && self
+                    .engine
+                    .as_ref()
+                    .is_some_and(|engine| engine.input_warning.is_none());
             let sense = if can_focus {
                 Sense::click()
             } else {
@@ -741,6 +776,18 @@ impl Desktop {
                         profile.clipboard = clipboard;
                     });
                 }
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(warning) = self
+                .engine
+                .as_ref()
+                .and_then(|engine| engine.input_warning.as_deref())
+            {
+                ui.label(self.text(
+                    "Keyboard and mouse need attention",
+                    "键鼠权限或设备配置待检查",
+                ))
+                .on_hover_text(warning);
             }
             if ui
                 .button(self.text("Advanced input settings", "高级输入设置"))
@@ -1175,15 +1222,13 @@ impl eframe::App for Desktop {
     fn logic(&mut self, context: &UiContext, _frame: &mut eframe::Frame) {
         if self.background {
             self.background = false;
-            if self.tray_ready {
-                context.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-            }
+            self.hide(context);
         }
         while let Ok(action) = self.tray_events.try_recv() {
             match action {
-                Action::Open => Self::reveal(context),
+                Action::Open => self.reveal(context),
                 Action::AddDevice => {
-                    Self::reveal(context);
+                    self.reveal(context);
                     self.page = Page::Workspace;
                     self.invite = self.profile.is_some();
                 }
@@ -1202,8 +1247,10 @@ impl eframe::App for Desktop {
                 #[cfg(target_os = "linux")]
                 Action::Available(available) => {
                     self.tray_ready = available;
-                    if !available {
-                        context.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    if available {
+                        self.recovery.stop();
+                    } else if self.hidden && !self.hide(context) {
+                        self.reveal(context);
                     }
                 }
             }
@@ -1219,13 +1266,19 @@ impl eframe::App for Desktop {
             self.page = Page::Settings;
         }
         if context.input(|input| input.viewport().close_requested())
-            && self.tray.is_some()
-            && self.tray_ready
             && (cfg!(target_os = "macos") || self.close_to_tray)
             && !self.quitting
+            && self.hide(context)
         {
             context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            context.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+        #[cfg(target_os = "linux")]
+        if self.recovery.enabled {
+            if self.recovery.requested() {
+                self.reveal(context);
+            } else {
+                context.request_repaint_after(Duration::from_millis(250));
+            }
         }
         if let Some(engine) = &mut self.engine {
             match engine.update() {

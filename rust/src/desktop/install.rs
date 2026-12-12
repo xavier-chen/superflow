@@ -1,4 +1,4 @@
-use crate::{config::Profile, settings};
+use crate::settings;
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     env,
@@ -149,7 +149,7 @@ pub fn set_autostart(profile: &Path, enabled: bool) -> Result<()> {
             Err(error) => Err(error.into()),
         };
     }
-    Profile::load(profile)?;
+    settings::load_compatible(profile)?;
     install(profile)?;
     write_launcher(
         &target,

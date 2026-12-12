@@ -28,6 +28,8 @@ mod mac_video;
 mod sender;
 #[cfg(target_os = "linux")]
 mod x11;
+#[cfg(target_os = "linux")]
+mod x11_image;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use sender::Service;
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]

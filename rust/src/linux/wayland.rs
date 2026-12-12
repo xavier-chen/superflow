@@ -273,7 +273,7 @@ fn to_evdev(hid: u16) -> Option<KeyCode> {
     Some(KeyCode(u16::from(keymap::to_x11(hid)?.checked_sub(8)?)))
 }
 
-fn desktop_size() -> Option<(f64, f64)> {
+pub(super) fn desktop_size() -> Option<(f64, f64)> {
     let (display, screen) = x11rb::connect(None).ok()?;
     let root = &display.setup().roots[screen];
     Some((

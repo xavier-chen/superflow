@@ -15,6 +15,7 @@ pub struct Engine {
     incoming: Receiver<String>,
     pub peers: BTreeSet<String>,
     pub last_error: Option<String>,
+    pub input_warning: Option<String>,
     viewer: Option<relay::Access>,
     viewer_access: Receiver<relay::Access>,
     offers: Receiver<u64>,
@@ -105,6 +106,7 @@ impl Engine {
             incoming,
             peers: BTreeSet::new(),
             last_error: None,
+            input_warning: None,
             viewer: None,
             viewer_access,
             offers,
@@ -167,6 +169,8 @@ impl Engine {
                 self.stats.remove(name);
             } else if let Some(message) = line.strip_prefix("SuperFlow Rust preview: ") {
                 self.last_error = Some(message.to_owned());
+            } else if let Some(message) = line.strip_prefix("input unavailable: ") {
+                self.input_warning = Some(message.to_owned());
             }
         }
         Ok(self.process.try_wait()?.is_none())

@@ -30,6 +30,8 @@ sound volume controls. Closing the
 workspace window keeps sharing active when a tray is available. Use the
 tray menu to reopen it or quit. The desktop build also supports the existing
 headless commands for testing and background nodes.
+When the Linux desktop has no tray service, reopening the application
+reveals the existing window and keeps its connections active.
 Open **Remote windows** from the workspace to browse a connected device's
 windows or displays while keyboard, mouse, clipboard, and audio stay active.
 Use **Share screen** on macOS or Linux X11 to send a window or display to a
@@ -111,6 +113,8 @@ session, passing `"$HOME/.config/SuperFlow/v2.json"` to `--config`. Stop the Go
 instance on that computer first. The backend uses XInput 2.1 for capture,
 XTEST for injection, and XFixes for cursor visibility. Ctrl+Alt+Esc releases
 the capture if an outbound handoff is active.
+Linux window and display capture use X11 shared memory when available and
+can also capture through a regular X11 connection. [X.Org MIT-SHM guide](https://www.x.org/releases/X11R7.6-RC1/doc/xextproto/shm.pdf#page=6)
 
 On Wayland, set `input_devices` to the readable keyboard and mouse paths
 under `/dev/input/by-id` and grant the user access to `/dev/uinput`.

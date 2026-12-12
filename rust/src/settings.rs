@@ -456,6 +456,32 @@ pub fn cli() -> Result<bool> {
                 profile.input,
                 profile.clipboard
             );
+            #[cfg(target_os = "linux")]
+            if profile.input {
+                match crate::linux::input_status(
+                    &profile.input_devices,
+                    (profile.screen_width, profile.screen_height),
+                ) {
+                    Ok(backend) => println!("Input backend: {backend}"),
+                    Err(error) => println!("Input setup: {error:#}"),
+                }
+            }
+            #[cfg(target_os = "macos")]
+            if profile.input {
+                println!(
+                    "Accessibility and Input Monitoring: {}",
+                    if crate::macos::input_permitted() {
+                        "granted"
+                    } else {
+                        "permission required"
+                    }
+                );
+            }
+            if profile.clipboard
+                && let Err(error) = arboard::Clipboard::new()
+            {
+                println!("Clipboard setup: {error}");
+            }
         }
         _ => unreachable!(),
     }

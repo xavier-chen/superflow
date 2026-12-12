@@ -103,18 +103,29 @@ impl Advanced {
 
 #[cfg(target_os = "linux")]
 pub fn detect_devices() -> Vec<PathBuf> {
-    let mut paths: Vec<_> = fs::read_dir("/dev/input/by-id")
-        .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name()
-                .and_then(std::ffi::OsStr::to_str)
-                .is_some_and(|name| name.ends_with("-event-kbd") || name.ends_with("-event-mouse"))
-        })
-        .collect();
-    paths.sort();
+    let mut known = std::collections::HashSet::new();
+    let mut paths = Vec::new();
+    for directory in ["/dev/input/by-id", "/dev/input/by-path"] {
+        let mut candidates: Vec<_> = fs::read_dir(directory)
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(std::ffi::OsStr::to_str)
+                    .is_some_and(|name| {
+                        name.ends_with("-event-kbd") || name.ends_with("-event-mouse")
+                    })
+            })
+            .collect();
+        candidates.sort();
+        paths.extend(
+            candidates
+                .into_iter()
+                .filter(|path| path.canonicalize().is_ok_and(|device| known.insert(device))),
+        );
+    }
     paths.truncate(16);
     paths
 }
