@@ -983,6 +983,46 @@ func TestRustLinuxWindowShare(t *testing.T) {
 		t.Fatal("stopping the active share did not release the sender")
 	}
 
+	desktop, err := peer.OpenWindow(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	displays, err := windowshare.Browse(desktop, windowshare.Displays)
+	if err != nil || len(displays) != 1 || !displays[0].Whole {
+		windowshare.Stop(desktop)
+		t.Fatalf("Rust did not list the X11 desktop: %+v %v", displays, err)
+	}
+	full, err := windowshare.RequestTarget(desktop, windowshare.TargetRequest{ID: displays[0].ID}, windowshare.Displays)
+	if err != nil || !full.Desktop || full.Resize {
+		windowshare.Stop(desktop)
+		t.Fatalf("invalid desktop share: %+v %v", full, err)
+	}
+	target := windowshare.Viewport{Width: 160, Height: 120, PixelWidth: 160, PixelHeight: 120}
+	if err := windowshare.SendCommand(desktop, windowshare.Command{Kind: "view", Viewport: target}); err != nil {
+		windowshare.Stop(desktop)
+		t.Fatal(err)
+	}
+	frame := make(chan *image.RGBA, 1)
+	go func() {
+		_ = windowshare.Receive(ctx, desktop, windowshare.Callbacks{Frame: func(_ windowshare.Layout, image *image.RGBA) {
+			select {
+			case frame <- image:
+			default:
+			}
+		}})
+	}()
+	select {
+	case image := <-frame:
+		w, h := float64(setup.WidthInPixels), float64(setup.HeightInPixels)
+		scale := min(1, 160/w, 120/h)
+		if image.Bounds().Dx() != max(2, int(w*scale)&^1) || image.Bounds().Dy() != max(2, int(h*scale)&^1) {
+			t.Fatalf("desktop capture did not keep the display's aspect ratio: %v", image.Bounds())
+		}
+	case <-ctx.Done():
+		t.Fatal("no frame arrived for the X11 desktop")
+	}
+	windowshare.Stop(desktop)
+
 	// Confirm that the Rust viewer can also decode the Go sender's frames.
 	cert, err := transport.ServerTLS(hub)
 	if err != nil {
