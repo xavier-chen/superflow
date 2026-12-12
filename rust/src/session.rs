@@ -3,7 +3,7 @@ use crate::{
     config::{Mode, Profile, Screen},
     discovery,
     input::{Link, Shared},
-    settings, windowshare,
+    relay, settings, windowshare,
     wire::{self, ClipboardText, Event, Hello, Kind},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -373,28 +373,45 @@ fn check_layout(profile: &Profile, peer: &Hello, layout: &[Screen]) -> Result<()
     Ok(())
 }
 
+#[derive(Clone)]
+struct Services {
+    input: Shared,
+    clipboard: Option<clipboard::Bridge>,
+    audio: Option<Arc<audio::Router>>,
+    windows: Option<windowshare::Service>,
+    relay: Option<relay::Registry>,
+}
+
 async fn serve(
     connection: Connection,
     session: Session,
-    input: &Shared,
-    clipboard: Option<&clipboard::Bridge>,
-    audio: Option<&audio::Router>,
-    windows: Option<&windowshare::Service>,
+    services: &Services,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
+    let (input, clipboard, audio, windows) = (
+        &services.input,
+        services.clipboard.as_ref(),
+        services.audio.as_deref(),
+        services.windows.as_ref(),
+    );
     let Session {
         peer,
         opus,
         layout,
         input_enabled,
         window,
-        window_browser: _,
+        window_browser,
         mut send,
         mut receive,
         mut clipboard_send,
         mut clipboard_receive,
         lease: _lease,
     } = session;
+    let _viewer = services
+        .relay
+        .as_ref()
+        .filter(|_| window_browser)
+        .map(|registry| registry.register(&peer, &connection));
     let (reliable, mut reliable_rx) = mpsc::channel::<Event>(128);
     let (motion, mut motion_rx) = watch::channel::<Option<Event>>(None);
     let (stop, mut stop_rx) = watch::channel(false);
@@ -588,6 +605,11 @@ async fn dial(endpoint: Endpoint, address: String) -> Option<Connection> {
     None
 }
 
+pub struct RunOptions {
+    pub discover: bool,
+    pub desktop: bool,
+}
+
 pub async fn run(
     profile: Profile,
     input: Shared,
@@ -595,9 +617,35 @@ pub async fn run(
     audio: Option<Arc<audio::Router>>,
     mut shutdown: watch::Receiver<bool>,
     peer_filter: Option<String>,
-    discover: bool,
+    options: RunOptions,
 ) -> Result<()> {
-    let windows = windowshare::Service::new(discover, profile.input);
+    let discover = options.discover;
+    let registry = if options.desktop {
+        match relay::Registry::start(shutdown.clone()).await {
+            Ok((registry, access, _worker)) => {
+                use std::io::Write as _;
+                writeln!(
+                    std::io::stdout().lock(),
+                    "viewer {}",
+                    serde_json::to_string(&access)?
+                )?;
+                Some(registry)
+            }
+            Err(error) => {
+                eprintln!("local window viewer unavailable: {error}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let services = Services {
+        input,
+        clipboard,
+        audio,
+        windows: windowshare::Service::new(discover, profile.input),
+        relay: registry,
+    };
     match profile.mode {
         Mode::Hub => {
             let address = if profile.listen.starts_with(':') {
@@ -641,22 +689,10 @@ pub async fn run(
                     incoming.refuse();
                     continue;
                 }
-                let (
-                    profile,
-                    directory,
-                    input,
-                    clipboard,
-                    audio,
-                    windows,
-                    peer_filter,
-                    mut shutdown,
-                ) = (
+                let (profile, directory, services, peer_filter, mut shutdown) = (
                     profile.clone(),
                     directory.clone(),
-                    input.clone(),
-                    clipboard.clone(),
-                    audio.clone(),
-                    windows.clone(),
+                    services.clone(),
                     peer_filter.clone(),
                     shutdown.clone(),
                 );
@@ -668,8 +704,8 @@ pub async fn run(
                             &profile,
                             peer_filter.as_deref(),
                             Some(&directory),
-                            windows.is_some(),
-                            false,
+                            services.windows.is_some(),
+                            services.relay.is_some(),
                         )
                         .await
                         {
@@ -686,16 +722,7 @@ pub async fn run(
                     };
                     match result {
                         Ok(Ok((connection, session))) => {
-                            if let Err(err) = serve(
-                                connection,
-                                session,
-                                &input,
-                                clipboard.as_ref(),
-                                audio.as_deref(),
-                                windows.as_ref(),
-                                shutdown,
-                            )
-                            .await
+                            if let Err(err) = serve(connection, session, &services, shutdown).await
                             {
                                 eprintln!("session ended: {err}");
                             }
@@ -727,20 +754,12 @@ pub async fn run(
             loop {
                 let result = tokio::select! {
                     _ = shutdown.wait_for(|stop| *stop) => break,
-                    result = connect(&endpoint, &profile, peer_filter.as_deref(), &browser, windows.is_some(), false) => result,
+                    result = connect(&endpoint, &profile, peer_filter.as_deref(), &browser, services.windows.is_some(), services.relay.is_some()) => result,
                 };
                 match result {
                     Ok((connection, session)) => {
-                        if let Err(err) = serve(
-                            connection,
-                            session,
-                            &input,
-                            clipboard.as_ref(),
-                            audio.as_deref(),
-                            windows.as_ref(),
-                            shutdown.clone(),
-                        )
-                        .await
+                        if let Err(err) =
+                            serve(connection, session, &services, shutdown.clone()).await
                         {
                             eprintln!("session ended: {err}");
                         }

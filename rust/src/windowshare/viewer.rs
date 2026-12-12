@@ -6,11 +6,10 @@ use super::{
 };
 use crate::{
     config::Profile,
-    session, settings,
+    relay, session, settings,
     wire::{Event, Kind},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use quinn::{RecvStream, SendStream};
 use serde::Serialize;
 use std::{
     env,
@@ -21,6 +20,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
+    io::{AsyncRead, AsyncWrite},
     sync::{mpsc, watch},
     time,
 };
@@ -32,6 +32,9 @@ use winit::{
     keyboard::{KeyCode, PhysicalKey},
     window::{Window, WindowId},
 };
+
+type ViewerSend = Box<dyn AsyncWrite + Send + Unpin>;
+type ViewerReceive = Box<dyn AsyncRead + Send + Unpin>;
 
 pub fn cli() -> Result<bool> {
     let mut args = env::args_os().skip(1);
@@ -63,11 +66,29 @@ pub fn cli() -> Result<bool> {
         "source type must be window, display, or all"
     );
     ensure!(!resize || control, "resizing requires --control");
-    let profile = Profile::load(&path.map_or_else(settings::default_path, Ok)?)?;
+    let local = env::var(relay::REQUEST_ENV)
+        .ok()
+        .map(|json| serde_json::from_str::<relay::LocalRequest>(&json))
+        .transpose()?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    let (connection, mut send, mut receive, targets) = runtime.block_on(browse(profile, &kind))?;
+    let (connection, mut send, mut receive) = runtime.block_on(async {
+        if let Some(local) = local {
+            let (receive, send) = local.open().await?.into_split();
+            return Ok::<_, anyhow::Error>((
+                None,
+                Box::new(send) as ViewerSend,
+                Box::new(receive) as ViewerReceive,
+            ));
+        }
+        let profile = Profile::load(&path.map_or_else(settings::default_path, Ok)?)?;
+        let connection = session::connect_viewer(profile).await?;
+        let (mut send, receive) = connection.connection.open_bi().await?;
+        send.write_all(&[STREAM]).await?;
+        Ok((Some(connection), Box::new(send), Box::new(receive)))
+    })?;
+    let targets = runtime.block_on(browse(&kind, &mut send, &mut receive))?;
     if show {
         let id = id.context("select an ID from window-list")?;
         ensure!(
@@ -116,23 +137,16 @@ fn option(args: &mut impl Iterator<Item = std::ffi::OsString>, name: &str) -> Re
 }
 
 async fn browse(
-    profile: Profile,
     kind: &str,
-) -> Result<(
-    session::ViewingSession,
-    SendStream,
-    RecvStream,
-    Vec<SourceInfo>,
-)> {
-    let connection = session::connect_viewer(profile).await?;
-    let (mut send, mut receive) = connection.connection.open_bi().await?;
-    send.write_all(&[STREAM]).await?;
+    send: &mut ViewerSend,
+    receive: &mut ViewerReceive,
+) -> Result<Vec<SourceInfo>> {
     if kind == "all" {
-        send_json(&mut send, BROWSE, &true).await?;
+        send_json(send, BROWSE, &true).await?;
     } else {
-        send_json(&mut send, BROWSE, &kind).await?;
+        send_json(send, BROWSE, &kind).await?;
     }
-    let (part, body) = read_part(&mut receive, Duration::from_secs(12)).await?;
+    let (part, body) = read_part(receive, Duration::from_secs(12)).await?;
     if part == STATUS {
         return Err(remote_status(&body));
     }
@@ -153,7 +167,7 @@ async fn browse(
             }),
         "invalid shared window list"
     );
-    Ok((connection, send, receive, targets))
+    Ok(targets)
 }
 
 fn remote_status(body: &[u8]) -> anyhow::Error {
@@ -218,8 +232,8 @@ struct Viewer {
 fn play(
     runtime: tokio::runtime::Runtime,
     offer: Offer,
-    send: SendStream,
-    receive: RecvStream,
+    send: ViewerSend,
+    receive: ViewerReceive,
 ) -> Result<()> {
     let event_loop = EventLoop::<Update>::with_user_event().build()?;
     let graphics = softbuffer::Context::new(event_loop.owned_display_handle())
@@ -263,8 +277,8 @@ fn play(
 }
 
 async fn stream(
-    mut send: SendStream,
-    mut receive: RecvStream,
+    mut send: ViewerSend,
+    mut receive: ViewerReceive,
     mut sizes: watch::Receiver<Option<Viewport>>,
     mut commands: mpsc::Receiver<RemoteAction>,
     mut pointer: watch::Receiver<Option<RemoteAction>>,

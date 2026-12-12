@@ -9,6 +9,7 @@ mod input;
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+mod relay;
 mod session;
 mod settings;
 #[cfg(windows)]
@@ -263,7 +264,16 @@ fn run() -> Result<()> {
                 (Some(audio), workers)
             };
             let result = session::run(
-                profile, input, clipboard, audio, shutdown, args.peer, !probe,
+                profile,
+                input,
+                clipboard,
+                audio,
+                shutdown,
+                args.peer,
+                session::RunOptions {
+                    discover: !probe,
+                    desktop: args.parent_watch,
+                },
             )
             .await;
             stop.send_replace(true);

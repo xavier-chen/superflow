@@ -1,12 +1,16 @@
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::wire::{Event, Kind};
 use anyhow::{Context, Result, ensure};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use quinn::{RecvStream, SendStream};
 use serde::{Deserialize, Serialize};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use serde::{Deserializer, de};
 use std::time::Duration;
-use tokio::{io::AsyncReadExt, time};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    time,
+};
 
 mod decoder;
 mod viewer;
@@ -191,7 +195,10 @@ fn limit(kind: u8) -> usize {
     }
 }
 
-async fn read_part(stream: &mut RecvStream, timeout: Duration) -> Result<(u8, Vec<u8>)> {
+async fn read_part(
+    stream: &mut (impl AsyncRead + Unpin),
+    timeout: Duration,
+) -> Result<(u8, Vec<u8>)> {
     time::timeout(timeout, async {
         let kind = stream.read_u8().await?;
         let size = stream.read_u32().await? as usize;
@@ -207,7 +214,7 @@ async fn read_part(stream: &mut RecvStream, timeout: Duration) -> Result<(u8, Ve
     .context("screen sharing read timed out")?
 }
 
-async fn write_part(stream: &mut SendStream, kind: u8, body: &[u8]) -> Result<()> {
+async fn write_part(stream: &mut (impl AsyncWrite + Unpin), kind: u8, body: &[u8]) -> Result<()> {
     ensure!(
         (1..=limit(kind)).contains(&body.len()),
         "invalid screen sharing frame size"
@@ -224,7 +231,11 @@ async fn write_part(stream: &mut SendStream, kind: u8, body: &[u8]) -> Result<()
     Ok(())
 }
 
-async fn send_json<T: Serialize>(stream: &mut SendStream, kind: u8, value: &T) -> Result<()> {
+async fn send_json<T: Serialize>(
+    stream: &mut (impl AsyncWrite + Unpin),
+    kind: u8,
+    value: &T,
+) -> Result<()> {
     write_part(stream, kind, &serde_json::to_vec(value)?).await
 }
 

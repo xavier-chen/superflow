@@ -23,6 +23,8 @@ routes, and switch between English and Simplified Chinese. Closing the
 workspace window keeps sharing active when a tray is available. Use the
 tray menu to reopen it or quit. The desktop build also supports the existing
 headless commands for testing and background nodes.
+Open **Remote windows** from the workspace to browse a connected device's
+windows or displays while keyboard, mouse, clipboard, and audio stay active.
 
 Use `superflow-rust install` to register the preview for the current user.
 On macOS, run it from a packaged `SuperFlow Rust Preview.app`. Use

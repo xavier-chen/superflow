@@ -1,5 +1,6 @@
 mod engine;
 mod install;
+mod media;
 mod tray;
 
 use crate::{
@@ -164,6 +165,7 @@ struct Desktop {
     invitation: String,
     status: Option<(bool, String)>,
     layout: Option<Vec<Screen>>,
+    media_picker: Option<media::Picker>,
     audio_devices: Option<Vec<AudioDevice>>,
     audio_draft: Option<crate::config::Audio>,
     refreshed_at: Instant,
@@ -203,6 +205,7 @@ impl Desktop {
             invitation: String::new(),
             status: None,
             layout: None,
+            media_picker: None,
             audio_devices: None,
             audio_draft: None,
             refreshed_at: Instant::now(),
@@ -435,6 +438,11 @@ impl Desktop {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.button(self.text("Adjust", "调整布局")).clicked() {
                         self.layout = self.profile.as_ref().map(|profile| profile.screens.clone());
+                    }
+                    if let Some(peer) = self.engine.as_ref().and_then(|engine| engine.peers.first())
+                        && ui.button(self.text("Remote windows", "远端窗口")).clicked()
+                    {
+                        self.media_picker = Some(media::Picker::new(peer.clone()));
                     }
                 });
             });
@@ -844,6 +852,11 @@ impl eframe::App for Desktop {
                 }
             });
         self.layout_editor(ui.ctx());
+        if let (Some(mut picker), Some(engine)) = (self.media_picker.take(), &self.engine)
+            && picker.show(ui.ctx(), engine, self.chinese)
+        {
+            self.media_picker = Some(picker);
+        }
     }
 }
 
