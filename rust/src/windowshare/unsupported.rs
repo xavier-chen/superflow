@@ -5,7 +5,7 @@ use quinn::Connection;
 pub struct Service;
 
 impl Service {
-    pub fn new(_enabled: bool) -> Option<Self> {
+    pub fn new(_enabled: bool, _input: bool) -> Option<Self> {
         None
     }
 

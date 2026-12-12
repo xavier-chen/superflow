@@ -592,7 +592,7 @@ pub async fn run(
     peer_filter: Option<String>,
     discover: bool,
 ) -> Result<()> {
-    let windows = windowshare::Service::new(discover);
+    let windows = windowshare::Service::new(discover, profile.input);
     match profile.mode {
         Mode::Hub => {
             let address = if profile.listen.starts_with(':') {

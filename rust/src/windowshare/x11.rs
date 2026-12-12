@@ -1,13 +1,22 @@
 use super::{MAX_VIDEO, SourceInfo, TargetKind, Viewport};
+use crate::{
+    linux::keymap,
+    wire::{Event, Kind},
+};
 use anyhow::{Context, Result, ensure};
 use oxideav_h264::encoder::session::{EncoderSession, SessionConfig};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use x11rb::{
     connection::Connection,
     image::Image,
     protocol::{
         composite::{ConnectionExt as _, Redirect},
-        xproto::{Atom, AtomEnum, ConnectionExt as _, MapState, Pixmap, Visualtype, Window},
+        xproto::{
+            Atom, AtomEnum, BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, ClientMessageEvent,
+            ConfigureWindowAux, ConnectionExt as _, EventMask, KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
+            MOTION_NOTIFY_EVENT, MapState, Pixmap, Visualtype, Window,
+        },
+        xtest::ConnectionExt as _,
     },
     rust_connection::RustConnection,
 };
@@ -128,7 +137,11 @@ impl Desktop {
             .copied()
     }
 
-    pub fn open(self, target: SourceInfo) -> Result<Source> {
+    pub fn open(
+        self,
+        target: SourceInfo,
+        permit: tokio::sync::OwnedSemaphorePermit,
+    ) -> Result<Source> {
         if !target.whole {
             ensure!(
                 self.pid(target.id) == target.pid,
@@ -157,6 +170,9 @@ impl Desktop {
             pixmap: None,
             redirected: false,
             encoder: None,
+            keys: BTreeSet::new(),
+            buttons: BTreeSet::new(),
+            _permit: permit,
         })
     }
 }
@@ -168,25 +184,63 @@ pub struct Source {
     pixmap: Option<(Pixmap, u16, u16)>,
     redirected: bool,
     encoder: Option<VideoEncoder>,
+    keys: BTreeSet<u8>,
+    buttons: BTreeSet<u8>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Bounds {
+    x: i16,
+    y: i16,
+    width: u16,
+    height: u16,
+    border: u16,
 }
 
 impl Source {
-    pub fn frame(&mut self, view: Viewport) -> Result<Option<VideoFrame>> {
+    fn bounds(&self) -> Result<Option<Bounds>> {
         let id = self.target.id;
-        let geometry = self.desktop.conn.get_geometry(id)?.reply()?;
+        let conn = &self.desktop.conn;
+        let geometry = conn.get_geometry(id)?.reply()?;
+        let mut x = 0;
+        let mut y = 0;
         if !self.target.whole {
-            let attributes = self.desktop.conn.get_window_attributes(id)?.reply()?;
+            let attributes = conn.get_window_attributes(id)?.reply()?;
             ensure!(
                 self.desktop.pid(id) == self.target.pid,
                 "shared X11 window changed"
             );
-            if attributes.map_state != MapState::VIEWABLE {
-                self.free_pixmap();
-                self.encoder = None;
+            let position = conn
+                .translate_coordinates(id, self.desktop.root, 0, 0)?
+                .reply()?;
+            if attributes.map_state != MapState::VIEWABLE || !position.same_screen {
                 return Ok(None);
             }
+            x = position.dst_x;
+            y = position.dst_y;
         }
-        let (width, height) = (geometry.width, geometry.height);
+        Ok(Some(Bounds {
+            x,
+            y,
+            width: geometry.width,
+            height: geometry.height,
+            border: geometry.border_width,
+        }))
+    }
+
+    pub fn frame(&mut self, view: Viewport, controlled: bool) -> Result<Option<VideoFrame>> {
+        let Some(bounds) = self.bounds()? else {
+            self.free_pixmap();
+            self.encoder = None;
+            self.release();
+            return Ok(None);
+        };
+        let focused = !controlled || self.focused()?;
+        if !focused {
+            self.release();
+        }
+        let (width, height) = (bounds.width, bounds.height);
         ensure!(
             width != 0 && height != 0 && usize::from(width) * usize::from(height) <= SOURCE_LIMIT,
             "unsupported X11 capture dimensions"
@@ -196,7 +250,7 @@ impl Source {
         let border = if self.target.whole {
             0
         } else {
-            i16::try_from(geometry.border_width)?
+            i16::try_from(bounds.border)?
         };
         let (image, _) = Image::get(&self.desktop.conn, drawable, border, border, width, height)?;
         if self
@@ -208,7 +262,153 @@ impl Source {
         }
         let encoder = self.encoder.as_mut().expect("initialized encoder");
         let picture = encoder.frame(&image, &self.visual)?;
-        Ok(Some(VideoFrame { size, picture }))
+        Ok(Some(VideoFrame {
+            size,
+            picture,
+            bounds,
+            focused,
+        }))
+    }
+
+    pub fn activate(&self) -> Result<()> {
+        if !self.target.whole
+            && let Some(atom) = self.desktop.atom("_NET_ACTIVE_WINDOW")
+        {
+            let event = ClientMessageEvent::new(32, self.target.id, atom, [2_u32, 0, 0, 0, 0]);
+            self.desktop
+                .conn
+                .send_event(
+                    false,
+                    self.desktop.root,
+                    EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                    event,
+                )?
+                .check()?;
+        }
+        Ok(())
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) -> Result<()> {
+        if !self.target.whole {
+            self.release();
+            let conn = &self.desktop.conn;
+            let screen = conn.get_geometry(self.desktop.root)?.reply()?;
+            let dimensions = ConfigureWindowAux::new()
+                .width(width.min(u32::from(screen.width)))
+                .height(height.min(u32::from(screen.height)));
+            // A window manager can refuse the request. The next capture uses the actual size.
+            let _ = conn.configure_window(self.target.id, &dimensions)?.check();
+        }
+        Ok(())
+    }
+
+    fn ancestor(&self, mut window: Window, expected: Window) -> Result<bool> {
+        for _ in 0..24 {
+            if window == expected {
+                return Ok(true);
+            }
+            if window == 0 || window == self.desktop.root {
+                break;
+            }
+            window = self.desktop.conn.query_tree(window)?.reply()?.parent;
+        }
+        Ok(false)
+    }
+
+    fn focused(&self) -> Result<bool> {
+        if self.target.whole {
+            return Ok(true);
+        }
+        let target = self
+            .desktop
+            .ids(self.desktop.root, "_NET_ACTIVE_WINDOW", AtomEnum::WINDOW, 1);
+        let conn = &self.desktop.conn;
+        if target.first() != Some(&self.target.id) {
+            return Ok(false);
+        }
+        let focus = conn.get_input_focus()?.reply()?.focus;
+        if focus < 2 {
+            return Ok(false);
+        }
+        self.ancestor(focus, self.target.id)
+    }
+
+    pub fn inject(&mut self, event: Event, bounds: Bounds) -> Result<()> {
+        if self.bounds()? != Some(bounds) || !self.focused()? {
+            self.release();
+            return Ok(());
+        }
+        if event.kind != Kind::Key {
+            let x = i32::from(bounds.x) + (event.x * f64::from(bounds.width - 1)).round() as i32;
+            let y = i32::from(bounds.y) + (event.y * f64::from(bounds.height - 1)).round() as i32;
+            let root = self.desktop.root;
+            let conn = &self.desktop.conn;
+            let screen = conn.get_geometry(root)?.reply()?;
+            if x < 0 || y < 0 || x >= i32::from(screen.width) || y >= i32::from(screen.height) {
+                self.release();
+                return Ok(());
+            }
+            let (x, y) = (i16::try_from(x)?, i16::try_from(y)?);
+            if !self.target.whole {
+                let root_hit = conn.translate_coordinates(root, root, x, y)?.reply()?.child;
+                if root_hit == 0 || !self.ancestor(self.target.id, root_hit)? {
+                    self.release();
+                    return Ok(());
+                }
+            }
+            self.fake(MOTION_NOTIFY_EVENT, 0, x, y)?;
+        }
+        match event.kind {
+            Kind::Key => {
+                if let Some(key) = keymap::to_x11(event.key) {
+                    if event.down {
+                        self.fake(KEY_PRESS_EVENT, key, 0, 0)?;
+                        self.keys.insert(key);
+                    } else if self.keys.contains(&key) {
+                        self.fake(KEY_RELEASE_EVENT, key, 0, 0)?;
+                        self.keys.remove(&key);
+                    }
+                }
+            }
+            Kind::Button => {
+                let button = [1, 3, 2, 8, 9][usize::from(event.button - 1)];
+                if event.down {
+                    self.fake(BUTTON_PRESS_EVENT, button, 0, 0)?;
+                    self.buttons.insert(button);
+                } else if self.buttons.contains(&button) {
+                    self.fake(BUTTON_RELEASE_EVENT, button, 0, 0)?;
+                    self.buttons.remove(&button);
+                }
+            }
+            Kind::Scroll => {
+                for (delta, negative, positive) in [(event.dx, 6, 7), (event.dy, 5, 4)] {
+                    let button = if delta < 0.0 { negative } else { positive };
+                    for _ in 0..delta.abs().round() as u16 {
+                        self.fake(BUTTON_PRESS_EVENT, button, 0, 0)?;
+                        self.fake(BUTTON_RELEASE_EVENT, button, 0, 0)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn fake(&self, action: u8, detail: u8, x: i16, y: i16) -> Result<()> {
+        self.desktop
+            .conn
+            .xtest_fake_input(action, detail, 0, self.desktop.root, x, y, 0)?
+            .check()?;
+        Ok(())
+    }
+
+    pub fn release(&mut self) {
+        for key in std::mem::take(&mut self.keys) {
+            let _ = self.fake(KEY_RELEASE_EVENT, key, 0, 0);
+        }
+        for button in std::mem::take(&mut self.buttons) {
+            let _ = self.fake(BUTTON_RELEASE_EVENT, button, 0, 0);
+        }
     }
 
     fn drawable(&mut self, width: u16, height: u16) -> Result<Pixmap> {
@@ -246,6 +446,7 @@ impl Source {
 
 impl Drop for Source {
     fn drop(&mut self) {
+        self.release();
         self.free_pixmap();
         if self.redirected {
             let _ = self
@@ -260,6 +461,8 @@ impl Drop for Source {
 pub struct VideoFrame {
     pub size: (u32, u32),
     pub picture: Vec<u8>,
+    pub bounds: Bounds,
+    pub focused: bool,
 }
 
 struct VideoEncoder {

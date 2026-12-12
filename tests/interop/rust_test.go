@@ -632,13 +632,24 @@ func TestRustLinuxWindowShare(t *testing.T) {
 	if err := xproto.MapWindowChecked(x, window).Check(); err != nil {
 		t.Fatal(err)
 	}
+	activeName := "_NET_ACTIVE_WINDOW"
+	active, err := xproto.InternAtom(x, false, uint16(len(activeName)), activeName).Reply()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := xproto.ChangePropertyChecked(x, xproto.PropModeReplace, setup.Root, active.Atom,
+		xproto.AtomWindow, 32, 1, listed[:]).Check(); err != nil {
+		t.Fatal(err)
+	}
+	if err := xproto.SetInputFocusChecked(x, xproto.InputFocusParent, window, xproto.TimeCurrentTime).Check(); err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
 	hub, err := config.New("hub", "Window Rust")
 	if err != nil {
 		t.Fatal(err)
 	}
-	hub.Input = false
 	hub.Listen = "127.0.0.1:0"
 	logs := startRust(t, ctx, binary, hub, "", true)
 	address := expectLog(t, ctx, logs, "Rust input hub listening on ")
@@ -672,8 +683,10 @@ func TestRustLinuxWindowShare(t *testing.T) {
 	if err != nil || len(targets) != 1 || targets[0].ID != uint32(window) || targets[0].Title != title {
 		t.Fatalf("Rust returned invalid X11 targets %+v: %v", targets, err)
 	}
-	offer, err := windowshare.RequestTarget(stream, windowshare.TargetRequest{ID: uint32(window)}, windowshare.ApplicationWindows)
-	if err != nil || offer.Title != title {
+	offer, err := windowshare.RequestTarget(stream, windowshare.TargetRequest{
+		ID: uint32(window), Control: true, Resize: true,
+	}, windowshare.ApplicationWindows)
+	if err != nil || offer.Title != title || !offer.Control || !offer.Resize {
 		t.Fatalf("Rust did not offer the selected window: %v", err)
 	}
 	if err := windowshare.SendCommand(stream, windowshare.Command{Kind: "view", Viewport: windowshare.Viewport{
@@ -681,18 +694,36 @@ func TestRustLinuxWindowShare(t *testing.T) {
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	done, stop := context.WithCancel(ctx)
-	defer stop()
-	var received *image.RGBA
-	err = windowshare.Receive(done, stream, windowshare.Callbacks{
-		Frame: func(layout windowshare.Layout, frame *image.RGBA) {
-			received = frame
-			stop()
-		},
-	})
-	if received == nil {
-		t.Fatalf("Go did not decode a Rust H.264 frame: %v", err)
+	type picture struct {
+		layout windowshare.Layout
+		frame  *image.RGBA
 	}
+	pictures := make(chan picture, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- windowshare.Receive(ctx, stream, windowshare.Callbacks{
+			Frame: func(layout windowshare.Layout, frame *image.RGBA) {
+				select {
+				case pictures <- picture{layout, frame}:
+				default:
+				}
+			},
+		})
+	}()
+	var decoded picture
+	select {
+	case decoded = <-pictures:
+	case err := <-done:
+		select {
+		case line := <-logs:
+			t.Log(line)
+		case <-time.After(150 * time.Millisecond):
+		}
+		t.Fatalf("Go did not decode a Rust H.264 frame: %v", err)
+	case <-ctx.Done():
+		t.Fatal("Go did not receive the Rust H.264 frame")
+	}
+	received := decoded.frame
 	if received.Bounds().Dx() != 160 || received.Bounds().Dy() != 120 {
 		t.Fatalf("the encoded frame does not fit the viewport: %v", received.Bounds())
 	}
@@ -700,6 +731,34 @@ func TestRustLinuxWindowShare(t *testing.T) {
 	if pixel.R < 150 || pixel.G > 130 || pixel.B > 110 {
 		t.Fatalf("decoded image does not contain the selected X11 window: %v", pixel)
 	}
+	geometry, err := xproto.GetGeometry(x, xproto.Drawable(window)).Reply()
+	if err != nil || geometry.Width != 160 || geometry.Height != 120 {
+		t.Fatalf("Rust did not match the X11 window size: %v", err)
+	}
+	input := windowshare.Command{Kind: "input", Epoch: decoded.layout.Epoch, Input: wire.Event{
+		Type: "key", Key: 229, Down: true, X: .5, Y: .5,
+	}}
+	if err := windowshare.SendCommand(stream, input); err != nil {
+		t.Fatal(err)
+	}
+	awaitShift := func(down bool) {
+		t.Helper()
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			keys, err := xproto.QueryKeymap(x).Reply()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if (keys.Keys[62/8]&(1<<(62%8)) != 0) == down {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("X11 Right Shift did not reach expected state %t", down)
+	}
+	awaitShift(true)
+	windowshare.Stop(stream)
+	awaitShift(false)
 }
 
 func expectRejected(t *testing.T, ctx context.Context, profile *config.Config) {

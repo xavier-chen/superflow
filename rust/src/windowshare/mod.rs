@@ -1,8 +1,13 @@
 use anyhow::{Context, Result, bail, ensure};
 use quinn::{Connection, RecvStream, SendStream};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
 use std::{sync::Arc, time::Duration};
-use tokio::{io::AsyncReadExt, sync::Semaphore, task::JoinSet, time};
+use tokio::{
+    io::AsyncReadExt,
+    sync::{OwnedSemaphorePermit, Semaphore},
+    task::JoinSet,
+    time,
+};
 
 mod x11;
 
@@ -22,12 +27,14 @@ const MAX_PIXELS: u32 = 3840 * 2160;
 #[derive(Clone)]
 pub struct Service {
     capture: Arc<Semaphore>,
+    input: bool,
 }
 
 impl Service {
-    pub fn new(enabled: bool) -> Option<Self> {
+    pub fn new(enabled: bool, input: bool) -> Option<Self> {
         (enabled && x11::available()).then(|| Self {
             capture: Arc::new(Semaphore::new(1)),
+            input,
         })
     }
 
@@ -64,10 +71,10 @@ impl Service {
             serde_json::Value::String(kind) if kind == "display" => TargetKind::Display,
             _ => bail!("invalid screen sharing source type"),
         };
-        let Ok(_permit) = self.capture.try_acquire() else {
+        let Ok(permit) = self.capture.clone().try_acquire_owned() else {
             return send_status(&mut send, "busy").await;
         };
-        self.share_x11(kind, send, receive).await
+        self.share_x11(kind, send, receive, permit).await
     }
 
     async fn share_x11(
@@ -75,6 +82,7 @@ impl Service {
         kind: TargetKind,
         mut send: SendStream,
         mut receive: RecvStream,
+        permit: OwnedSemaphorePermit,
     ) -> Result<()> {
         use std::sync::Mutex;
         use tokio::{sync::watch, task::spawn_blocking};
@@ -108,10 +116,10 @@ impl Service {
                 target.title.clone()
             },
             desktop: target.whole,
-            control: false,
-            resize: false,
+            control: self.input && request.control,
+            resize: self.input && request.resize,
         };
-        let source = match spawn_blocking(move || source.open(target)).await? {
+        let source = match spawn_blocking(move || source.open(target, permit)).await? {
             Ok(source) => source,
             Err(_) => return send_status(&mut send, "closed").await,
         };
@@ -121,12 +129,43 @@ impl Service {
             return Ok(());
         };
         let (view, mut viewport) = watch::channel(initial);
+        let (display, displayed) = watch::channel::<Option<(u64, x11::Bounds)>>(None);
+        let source = Arc::new(Mutex::new(source));
+        if offer.control {
+            let source = source.clone();
+            spawn_blocking(move || source.lock().expect("X11 capture").activate()).await??;
+        }
         let input = async {
             loop {
                 let command = read_command(&mut receive, Duration::from_secs(5)).await?;
                 match command.kind.as_str() {
                     "view" => {
-                        view.send_replace(command.viewport.expect("validated view"));
+                        let viewport = command.viewport.expect("validated view");
+                        if *view.borrow() != viewport {
+                            display.send_replace(None);
+                            let source = source.clone();
+                            spawn_blocking(move || source.lock().expect("X11 capture").release())
+                                .await?;
+                            view.send_replace(viewport);
+                        }
+                    }
+                    "release" => {
+                        let source = source.clone();
+                        spawn_blocking(move || source.lock().expect("X11 capture").release())
+                            .await?;
+                    }
+                    "input" if offer.control => {
+                        let visible = *displayed.borrow();
+                        if let Some((epoch, bounds)) = visible
+                            && command.epoch == epoch
+                        {
+                            let event = command.input.expect("validated input");
+                            let source = source.clone();
+                            spawn_blocking(move || {
+                                source.lock().expect("X11 capture").inject(event, bounds)
+                            })
+                            .await??;
+                        }
                     }
                     "decline" => return Ok(()),
                     _ => {}
@@ -134,19 +173,36 @@ impl Service {
             }
         };
         let frames = async {
-            let source = Arc::new(Mutex::new(source));
             let mut tick = time::interval(Duration::from_millis(1000 / 30));
             tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
             let mut layout: Option<Layout> = None;
             let mut state = None;
             let mut last_status = time::Instant::now();
+            let mut previous_view = None;
+            let mut previous_bounds = None;
             loop {
                 tick.tick().await;
                 let view = *viewport.borrow_and_update();
                 let next = source.clone();
-                let result =
-                    spawn_blocking(move || next.lock().expect("X11 capture").frame(view)).await??;
-                let Some(x11::VideoFrame { size, picture }) = result else {
+                let viewport_changed = previous_view.replace(view) != Some(view);
+                let resize = offer.resize && !view.native && viewport_changed;
+                let result = spawn_blocking(move || {
+                    let mut source = next.lock().expect("X11 capture");
+                    if resize {
+                        source.resize(view.width, view.height)?;
+                    }
+                    source.frame(view, offer.control)
+                })
+                .await??;
+                let Some(x11::VideoFrame {
+                    size,
+                    picture,
+                    bounds,
+                    focused,
+                }) = result
+                else {
+                    display.send_replace(None);
+                    previous_bounds = None;
                     if state != Some("hidden") || last_status.elapsed() >= Duration::from_secs(1) {
                         send_json(&mut send, STATUS, &"hidden").await?;
                         state = Some("hidden");
@@ -154,7 +210,11 @@ impl Service {
                     }
                     continue;
                 };
-                if layout.is_none_or(|layout| (layout.width, layout.height) != size) {
+                if viewport_changed
+                    || previous_bounds != Some(bounds)
+                    || layout.is_none_or(|layout| (layout.width, layout.height) != size)
+                {
+                    display.send_replace(None);
                     let epoch = layout.map_or(1, |previous| previous.epoch + 1);
                     let next = Layout {
                         epoch,
@@ -163,12 +223,17 @@ impl Service {
                     };
                     send_json(&mut send, LAYOUT, &next).await?;
                     layout = Some(next);
+                    previous_bounds = Some(bounds);
                 }
-                if state != Some("active") {
-                    send_json(&mut send, STATUS, &"active").await?;
-                    state = Some("active");
+                let next_state = if focused { "active" } else { "focus" };
+                if state != Some(next_state) {
+                    send_json(&mut send, STATUS, &next_state).await?;
+                    state = Some(next_state);
                 }
                 write_part(&mut send, VIDEO, &picture).await?;
+                if !viewport.has_changed().unwrap_or(false) {
+                    display.send_replace(Some((layout.expect("published layout").epoch, bounds)));
+                }
             }
         };
         tokio::select! {
@@ -223,7 +288,7 @@ struct Layout {
     height: u32,
 }
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]
 struct Viewport {
     width: u32,
@@ -266,6 +331,18 @@ struct Command {
     kind: String,
     // Go includes a zero-value Viewport with non-view commands.
     viewport: Option<Viewport>,
+    #[serde(default)]
+    epoch: u64,
+    #[serde(default, deserialize_with = "window_input")]
+    input: Option<Event>,
+}
+
+fn window_input<'de, D: Deserializer<'de>>(decoder: D) -> Result<Option<Event>, D::Error> {
+    let input = Option::<serde_json::Value>::deserialize(decoder)?;
+    input
+        .filter(|input| input.get("type").and_then(|kind| kind.as_str()) != Some(""))
+        .map(|input| serde_json::from_value(input).map_err(de::Error::custom))
+        .transpose()
 }
 
 async fn read_command(stream: &mut RecvStream, timeout: Duration) -> Result<Command> {
@@ -283,6 +360,20 @@ async fn read_command(stream: &mut RecvStream, timeout: Duration) -> Result<Comm
         command.kind != "view" || command.viewport.is_some_and(Viewport::valid),
         "invalid viewport"
     );
+    if command.kind == "input" {
+        ensure!(command.epoch != 0, "invalid screen input epoch");
+        let event = command
+            .input
+            .context("missing screen input event")?
+            .validate()?;
+        ensure!(
+            matches!(
+                event.kind,
+                Kind::Move | Kind::Key | Kind::Button | Kind::Scroll
+            ),
+            "invalid screen input type"
+        );
+    }
     Ok(command)
 }
 
@@ -336,3 +427,4 @@ async fn send_status(stream: &mut SendStream, status: &str) -> Result<()> {
     stream.finish()?;
     Ok(())
 }
+use crate::wire::{Event, Kind};

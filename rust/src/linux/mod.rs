@@ -1,4 +1,4 @@
-mod keymap;
+pub(crate) mod keymap;
 
 use crate::{
     input::{NativeAction, Shared, log_shift},
