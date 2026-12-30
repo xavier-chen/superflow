@@ -1,4 +1,4 @@
-use crate::relay;
+use crate::{config::Screen, relay};
 use anyhow::{Context, Result};
 use eframe::egui;
 use std::{
@@ -14,6 +14,7 @@ pub struct Engine {
     process: Child,
     incoming: Receiver<String>,
     pub peers: BTreeSet<String>,
+    pub node_layout: Option<[Screen; 2]>,
     pub last_error: Option<String>,
     pub input_warning: Option<String>,
     viewer: Option<relay::Access>,
@@ -105,6 +106,7 @@ impl Engine {
             process,
             incoming,
             peers: BTreeSet::new(),
+            node_layout: None,
             last_error: None,
             input_warning: None,
             viewer: None,
@@ -164,9 +166,12 @@ impl Engine {
                 && let Some((name, _)) = rest.rsplit_once("; layout: ")
             {
                 self.peers.insert(name.to_owned());
+            } else if let Some(json) = line.strip_prefix("node layout: ") {
+                self.node_layout = serde_json::from_str(json).ok();
             } else if let Some(name) = line.strip_prefix("peer disconnected: ") {
                 self.peers.remove(name);
                 self.stats.remove(name);
+                self.node_layout = None;
             } else if let Some(message) = line.strip_prefix("SuperFlow: ") {
                 self.last_error = Some(message.to_owned());
             } else if let Some(message) = line.strip_prefix("input unavailable: ") {

@@ -420,6 +420,11 @@ async fn serve(
         .map(|s| format!("{} ({}, {})", s.name, s.x, s.y))
         .collect();
     eprintln!("peer connected: {peer}; layout: {}", positions.join(", "));
+    // Nodes may only have their own screen on disk. Give the desktop the same
+    // negotiated coordinates as the input engine, without changing the profile.
+    if services.relay.is_some() && _lease.is_none() && layout.len() == 2 {
+        eprintln!("node layout: {}", serde_json::to_string(&layout)?);
+    }
     let mut clipboard_updates = clipboard.map(clipboard::Bridge::subscribe);
     let peer_name: Arc<str> = Arc::from(peer.as_str());
     let mut audio_packets = audio.and_then(|router| router.connect(peer_name.clone(), opus));

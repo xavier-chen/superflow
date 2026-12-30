@@ -1,4 +1,5 @@
 mod advanced;
+mod appearance;
 mod engine;
 mod install;
 mod media;
@@ -6,15 +7,17 @@ mod preferences;
 #[cfg(target_os = "linux")]
 mod recovery;
 mod tray;
+mod workspace;
 
 use crate::{
     config::{Audio, AudioCodec, Mode, Profile, Screen},
     settings,
 };
 use anyhow::{Context, Result, anyhow, bail};
+use appearance::{configure, emphasis, switch};
 use eframe::egui::{
-    self, Align, Color32, Context as UiContext, CornerRadius, FontData, FontFamily, Frame, Layout,
-    Margin, RichText, Sense, Stroke, Vec2,
+    self, Align, Color32, Context as UiContext, CornerRadius, Frame, Layout, Margin, RichText,
+    Sense, Stroke, Vec2,
 };
 use engine::Engine;
 use preferences::{Language, Legacy};
@@ -31,12 +34,12 @@ use std::{
 };
 use tray::{Action, Tray};
 
-const BACKGROUND: Color32 = Color32::from_rgb(245, 246, 243);
+const BACKGROUND: Color32 = Color32::from_rgb(249, 249, 246);
 const PAPER: Color32 = Color32::WHITE;
-const INK: Color32 = Color32::from_rgb(26, 41, 45);
-const SECONDARY: Color32 = Color32::from_rgb(91, 109, 111);
-const BORDER: Color32 = Color32::from_rgb(221, 229, 224);
-const ACCENT: Color32 = Color32::from_rgb(34, 93, 91);
+const INK: Color32 = Color32::from_rgb(37, 43, 45);
+const SECONDARY: Color32 = Color32::from_rgb(102, 115, 118);
+const BORDER: Color32 = Color32::from_rgb(222, 226, 220);
+const ACCENT: Color32 = Color32::from_rgb(52, 71, 80);
 const LIVE: Color32 = Color32::from_rgb(41, 124, 100);
 
 pub fn cli() -> Result<bool> {
@@ -107,10 +110,11 @@ pub fn cli() -> Result<bool> {
         width: 32,
         height: 32,
     };
+    let logo = egui::ColorImage::from_rgba_unmultiplied([32, 32], &icon.rgba);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_app_id("io.github.xavier-chen.superflow")
-            .with_inner_size([800.0, 550.0])
+            .with_inner_size([1060.0, 700.0])
             .with_min_inner_size([680.0, 510.0])
             .with_icon(icon),
         renderer: eframe::Renderer::Glow,
@@ -127,6 +131,7 @@ pub fn cli() -> Result<bool> {
                 profile,
                 background,
                 &created.egui_ctx,
+                logo,
             )))
         }),
     )
@@ -141,6 +146,21 @@ fn event_loop_options() -> Option<eframe::EventLoopBuilderHook> {
         use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
         builder.with_activation_policy(ActivationPolicy::Accessory);
     }));
+    // winit's native Wayland backend cannot hide, unminimize or focus a
+    // toplevel. Prefer XWayland only for the tray window. Keep WAYLAND_DISPLAY
+    // intact so the sharing engine still uses evdev and uinput.
+    #[cfg(target_os = "linux")]
+    if ["WAYLAND_DISPLAY", "WAYLAND_SOCKET"]
+        .iter()
+        .any(|key| env::var_os(key).is_some_and(|value| !value.is_empty()))
+        && env::var_os("DISPLAY").is_some_and(|value| !value.is_empty())
+        && x11rb::connect(None).is_ok()
+    {
+        return Some(Box::new(|builder| {
+            use winit::platform::x11::EventLoopBuilderExtX11;
+            builder.with_x11();
+        }));
+    }
     #[cfg(not(target_os = "macos"))]
     None
 }
@@ -188,14 +208,17 @@ struct GainEditor {
     before_mute: f64,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Workspace,
+    Devices,
+    Input,
     Audio,
     Settings,
 }
 
 struct Desktop {
+    logo: egui::TextureHandle,
     path: PathBuf,
     profile: Option<Profile>,
     engine: Option<Engine>,
@@ -230,7 +253,13 @@ struct Desktop {
 }
 
 impl Desktop {
-    fn new(path: PathBuf, profile: Option<Profile>, background: bool, context: &UiContext) -> Self {
+    fn new(
+        path: PathBuf,
+        profile: Option<Profile>,
+        background: bool,
+        context: &UiContext,
+        logo: egui::ColorImage,
+    ) -> Self {
         let legacy = Legacy::for_profile(&path);
         let language = fs::read_to_string(path.with_extension("desktop-language"))
             .ok()
@@ -252,7 +281,9 @@ impl Desktop {
         let resume = saved_switch(&path, "desktop-resume", legacy.resume.unwrap_or(false));
         let close_to_tray =
             saved_switch(&path, "desktop-close", legacy.close_to_tray.unwrap_or(true));
+        let logo = context.load_texture("superflow-logo", logo, egui::TextureOptions::LINEAR);
         let mut app = Self {
+            logo,
             #[cfg(target_os = "linux")]
             recovery: recovery::Recovery::new(&path),
             path,
@@ -332,9 +363,11 @@ impl Desktop {
         context.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         context.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         context.send_viewport_cmd(egui::ViewportCommand::Focus);
+        // A tray event can run in a logic-only pass while the window is unmapped.
+        context.request_repaint();
     }
 
-    fn hide(&mut self, context: &UiContext) -> bool {
+    fn hide(&mut self, context: &UiContext, _frame: &eframe::Frame) -> bool {
         if !self.tray_ready {
             #[cfg(target_os = "linux")]
             if self.recovery.start().is_err() {
@@ -342,6 +375,19 @@ impl Desktop {
             }
             #[cfg(not(target_os = "linux"))]
             return false;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+            if _frame
+                .display_handle()
+                .is_ok_and(|display| matches!(display.as_raw(), RawDisplayHandle::Wayland(_)))
+            {
+                // Without XWayland, let the shell minimize and restore the window.
+                // Never suppress painting on a surface we cannot actually hide.
+                context.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                return true;
+            }
         }
         self.hidden = true;
         context.send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -455,42 +501,13 @@ impl Desktop {
         self.set_status(result);
     }
 
-    fn heading(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("SuperFlow").size(27.0).strong().color(INK));
-            if self.profile.is_some() {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    for (title, page) in [
-                        (self.text("Settings", "设置"), Page::Settings),
-                        (self.text("Audio", "声音"), Page::Audio),
-                        (self.text("Devices", "设备"), Page::Workspace),
-                    ] {
-                        if ui.selectable_label(self.page == page, title).clicked() {
-                            if page == Page::Audio && self.page != Page::Audio {
-                                self.audio_draft =
-                                    self.profile.as_ref().map(|profile| profile.audio.clone());
-                            }
-                            self.page = page;
-                        }
-                    }
-                });
-            }
-        });
-        ui.add_space(17.0);
-    }
-
     fn setup(&mut self, ui: &mut egui::Ui) {
         card().show(ui, |ui| {
-            ui.set_max_width(600.0);
-            ui.heading(self.text("Set up your workspace", "创建工作区"));
-            ui.add_space(8.0);
-            ui.label(self.text(
-                "Connect the computers you use together.",
-                "连接需要一起使用的电脑。",
-            ));
-            ui.add_space(16.0);
+            ui.set_max_width(ui.available_width().min(600.0));
+            ui.heading(self.text("Set up SuperFlow", "设置 SuperFlow"));
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.radio_value(
+                ui.selectable_value(
                     &mut self.join,
                     false,
                     if self.chinese {
@@ -499,7 +516,7 @@ impl Desktop {
                         "Create a workspace"
                     },
                 );
-                ui.radio_value(
+                ui.selectable_value(
                     &mut self.join,
                     true,
                     if self.chinese {
@@ -550,216 +567,17 @@ impl Desktop {
         });
     }
 
-    fn workspace(&mut self, ui: &mut egui::Ui) {
-        let Some(profile) = &self.profile else {
-            self.setup(ui);
-            return;
-        };
-        let online = self.engine.as_ref().map_or(0, |engine| engine.peers.len());
-        let running = self.engine.is_some();
-        let hub = profile.mode == Mode::Hub;
-        let laptop = profile.name.clone();
-        let traffic = self.engine.as_ref().map(|engine| {
-            let (tx, rx) = engine.stats.values().fold((0.0, 0.0), |(tx, rx), peer| {
-                (tx + peer.send_rate, rx + peer.receive_rate)
-            });
-            format!("↑ {}  ↓ {}", rate(tx), rate(rx))
-        });
+    fn input_settings(&mut self, ui: &mut egui::Ui) {
         card().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let color = if online != 0 { LIVE } else { SECONDARY };
-                ui.label(RichText::new("●").color(color));
-                ui.vertical(|ui| {
-                    ui.label(RichText::new(&laptop).size(18.0).strong().color(INK));
-                    ui.label(
-                        RichText::new(if running {
-                            if self.chinese {
-                                format!("{online} 台设备在线")
-                            } else {
-                                format!("{online} devices online")
-                            }
-                        } else {
-                            self.text("Sharing paused", "共享已暂停").to_owned()
-                        })
-                        .color(SECONDARY),
-                    );
-                    if let Some(traffic) = &traffic
-                        && online > 0
-                    {
-                        ui.label(RichText::new(traffic).size(12.0).color(SECONDARY));
-                    }
-                });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let label = if running {
-                        self.text("Pause sharing", "暂停共享")
-                    } else {
-                        self.text("Start sharing", "开始共享")
-                    };
-                    if primary(ui, label).clicked() {
-                        self.toggle(ui.ctx());
-                    }
-                    if hub && ui.button(self.text("Add device", "添加设备")).clicked() {
-                        self.invite = true;
-                    }
-                });
-            });
-        });
-        ui.add_space(14.0);
-        card().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(self.text("Screen layout", "设备布局"))
-                        .size(17.0)
-                        .strong(),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button(self.text("Adjust", "调整布局")).clicked() {
-                        self.layout = self.profile.as_ref().map(|profile| profile.screens.clone());
-                    }
-                    if let Some(peer) = self.engine.as_ref().and_then(|engine| engine.peers.first())
-                    {
-                        if ui.button(self.text("Remote windows", "远端窗口")).clicked() {
-                            self.media_picker = Some(media::Picker::new(peer.clone(), false));
-                        }
-                        if self.media_share.is_some() {
-                            if ui
-                                .button(self.text("Stop screen share", "停止画面共享"))
-                                .clicked()
-                            {
-                                self.media_share = None;
-                            }
-                        } else if cfg!(any(target_os = "linux", target_os = "macos"))
-                            && ui.button(self.text("Share screen", "共享画面")).clicked()
-                        {
-                            self.media_picker = Some(media::Picker::new(peer.clone(), true));
-                        }
-                    }
-                });
-            });
-            ui.add_space(10.0);
-            if let Some(profile) = &self.profile
-                && let Some(peer) = self.board(ui, profile)
-                && let Some(engine) = &mut self.engine
-            {
-                let result = engine.focus(&peer);
-                self.set_status(result);
-            }
-        });
-    }
-
-    fn board(&self, ui: &mut egui::Ui, profile: &Profile) -> Option<String> {
-        let (rect, _) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), 174.0), Sense::hover());
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(8), BACKGROUND);
-        let first = profile.screens.first()?;
-        let (mut left, mut right, mut top, mut bottom) = (first.x, first.x, first.y, first.y);
-        for screen in &profile.screens {
-            left = left.min(screen.x);
-            right = right.max(screen.x);
-            top = top.min(screen.y);
-            bottom = bottom.max(screen.y);
-        }
-        let span_x = ((i64::from(right) - i64::from(left)) as f32 + 1.0).max(1.0);
-        let span_y = ((i64::from(bottom) - i64::from(top)) as f32 + 1.0).max(1.0);
-        let dx = ((rect.width() - 24.0) / span_x).min(164.0);
-        let dy = ((rect.height() - 16.0) / span_y).min(114.0);
-        if dx < 28.0 || dy < 22.0 {
-            ui.painter().text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                self.text(
-                    "Open Adjust to see the full layout",
-                    "打开调整布局查看全部设备",
-                ),
-                egui::FontId::proportional(14.0),
-                SECONDARY,
-            );
-            return None;
-        }
-        let mut focused = None;
-        for screen in &profile.screens {
-            let x = (i64::from(screen.x) - i64::from(left)) as f32 + 0.5;
-            let y = (i64::from(screen.y) - i64::from(top)) as f32 + 0.5;
-            let center =
-                rect.center() + Vec2::new((x - span_x * 0.5) * dx, (y - span_y * 0.5) * dy);
-            let local = screen.name == profile.name;
-            let connected = self
-                .engine
-                .as_ref()
-                .is_some_and(|engine| engine.peers.contains(&screen.name));
-            let card =
-                egui::Rect::from_center_size(center, Vec2::new(dx - 9.0, (dy - 10.0).min(74.0)));
-            ui.painter().rect(
-                card,
-                CornerRadius::same(7),
-                PAPER,
-                Stroke::new(1.0, if local { ACCENT } else { BORDER }),
-                egui::StrokeKind::Inside,
-            );
-            let count = ((dx - 18.0) / 8.0) as usize;
-            let mut label: String = screen.name.chars().take(count).collect();
-            if label.len() < screen.name.len() {
-                label.push('…');
-            }
-            ui.painter().text(
-                center,
-                egui::Align2::CENTER_CENTER,
-                label,
-                egui::FontId::proportional(13.0),
-                INK,
-            );
-            if local || connected {
-                ui.painter()
-                    .circle_filled(card.right_bottom() - Vec2::splat(8.0), 2.8, LIVE);
-            }
-            let can_focus = profile.input
-                && (local || connected)
-                && self
-                    .engine
-                    .as_ref()
-                    .is_some_and(|engine| engine.input_warning.is_none());
-            let sense = if can_focus {
-                Sense::click()
-            } else {
-                Sense::hover()
-            };
-            let tooltip = self
-                .engine
-                .as_ref()
-                .and_then(|engine| engine.stats.get(&screen.name))
-                .map_or_else(
-                    || screen.name.clone(),
-                    |stats| {
-                        format!(
-                            "{}\n{} {:.1} ms\n↑ {}  ↓ {}",
-                            screen.name,
-                            self.text("Round trip", "往返"),
-                            stats.latency(),
-                            rate(stats.send_rate),
-                            rate(stats.receive_rate)
-                        )
-                    },
-                );
-            if ui
-                .interact(card, ui.scope_id().with(&screen.name), sense)
-                .on_hover_text(tooltip)
-                .clicked()
-            {
-                focused = Some(screen.name.clone());
-            }
-        }
-        focused
-    }
-
-    fn preferences(&mut self, ui: &mut egui::Ui) {
-        card().show(ui, |ui| {
-            ui.heading(self.text("Sharing", "共享"));
+            ui.set_min_width(ui.available_width());
+            ui.heading(self.text("Sharing", "共享功能"));
             if let Some(profile) = &self.profile {
                 let (mut input, mut clipboard) = (profile.input, profile.clipboard);
-                let changed_input = ui
-                    .checkbox(&mut input, self.text("Keyboard and mouse", "键盘和鼠标"))
-                    .changed();
+                let changed_input = switch(
+                    ui,
+                    self.text("Keyboard and mouse", "键盘和鼠标"),
+                    &mut input,
+                );
                 #[cfg(target_os = "macos")]
                 if input && !crate::macos::input_permitted() {
                     ui.label(self.text(
@@ -767,9 +585,12 @@ impl Desktop {
                         "请开启辅助功能和输入监控权限，再重新启动共享。",
                     ));
                 }
-                let changed_clipboard = ui
-                    .checkbox(&mut clipboard, self.text("Text clipboard", "文本剪贴板"))
-                    .changed();
+                ui.separator();
+                let changed_clipboard = switch(
+                    ui,
+                    self.text("Text clipboard", "文本剪贴板"),
+                    &mut clipboard,
+                );
                 if changed_input || changed_clipboard {
                     self.edit_profile(ui.ctx(), |profile| {
                         profile.input = input;
@@ -795,40 +616,44 @@ impl Desktop {
             {
                 self.advanced = self.profile.as_ref().map(advanced::Advanced::new);
             }
-            if ui
-                .checkbox(
-                    &mut self.resume,
-                    if self.chinese {
-                        "打开时恢复共享"
-                    } else {
-                        "Restore sharing when opened"
-                    },
-                )
-                .changed()
-            {
+        });
+    }
+
+    fn preferences(&mut self, ui: &mut egui::Ui) {
+        card().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.heading(self.text("General", "通用"));
+            let resume = self.text("Restore sharing when opened", "打开时恢复共享");
+            if switch(ui, resume, &mut self.resume) {
                 self.set_status(write_switch(&self.path, "desktop-resume", self.resume));
             }
-            if !cfg!(target_os = "macos")
-                && ui
-                    .checkbox(
-                        &mut self.close_to_tray,
-                        if self.chinese {
-                            "关闭窗口后继续共享"
-                        } else {
-                            "Keep sharing when the window closes"
-                        },
-                    )
-                    .changed()
-            {
-                self.set_status(write_switch(
-                    &self.path,
-                    "desktop-close",
-                    self.close_to_tray,
-                ));
+            ui.separator();
+            let mut auto = install::autostart_enabled().unwrap_or(false);
+            if switch(
+                ui,
+                self.text("Start sharing at sign-in", "登录后在后台共享"),
+                &mut auto,
+            ) {
+                self.set_status(install::set_autostart(&self.path, auto));
             }
-            ui.add_space(17.0);
+            if !cfg!(target_os = "macos") {
+                ui.separator();
+                let label = self.text("Keep sharing when the window closes", "关闭窗口后继续共享");
+                if switch(ui, label, &mut self.close_to_tray) {
+                    self.set_status(write_switch(
+                        &self.path,
+                        "desktop-close",
+                        self.close_to_tray,
+                    ));
+                }
+            }
+            ui.separator();
             self.language(ui);
-            ui.add_space(10.0);
+        });
+        ui.add_space(6.0);
+        card().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.heading(self.text("Application", "应用程序"));
             ui.horizontal(|ui| {
                 if ui
                     .button(self.text("Install for this user", "安装到当前用户"))
@@ -844,19 +669,6 @@ impl Desktop {
                         Err(error) => self.status = Some((true, error.to_string())),
                     }
                 }
-                let mut auto = install::autostart_enabled().unwrap_or(false);
-                if ui
-                    .checkbox(
-                        &mut auto,
-                        self.text("Start sharing at sign-in", "登录后在后台共享"),
-                    )
-                    .changed()
-                {
-                    self.set_status(install::set_autostart(&self.path, auto));
-                }
-            });
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
                 if ui
                     .button(self.text("Reload configuration", "重新载入配置"))
                     .clicked()
@@ -872,8 +684,16 @@ impl Desktop {
                     });
                     self.set_status(result);
                 }
-                ui.add(egui::Label::new(self.path.display().to_string()).truncate());
             });
+            ui.add(
+                egui::Label::new(
+                    RichText::new(self.path.display().to_string())
+                        .size(12.)
+                        .color(SECONDARY),
+                )
+                .truncate(),
+            )
+            .on_hover_text(self.path.display().to_string());
         });
     }
 
@@ -882,9 +702,11 @@ impl Desktop {
             ui.label(self.text("Language", "语言"));
             let before = self.language;
             let system = self.text("System", "跟随系统");
-            ui.selectable_value(&mut self.language, Language::System, system);
-            ui.selectable_value(&mut self.language, Language::English, "English");
-            ui.selectable_value(&mut self.language, Language::Chinese, "简体中文");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.selectable_value(&mut self.language, Language::Chinese, "简体中文");
+                ui.selectable_value(&mut self.language, Language::English, "English");
+                ui.selectable_value(&mut self.language, Language::System, system);
+            });
             if before != self.language {
                 self.chinese = self.language.chinese();
                 if let Some(tray) = &self.tray {
@@ -925,20 +747,24 @@ impl Desktop {
         let zh = self.chinese;
         let mut save = false;
         let mut preset = None;
-        card().show(ui, |ui| {
+        let compact = ui.available_height() < 452.0;
+        let spacing = if compact { 5.0 } else { 11.0 };
+        let panel = if compact {
+            card().inner_margin(Margin::same(12))
+        } else {
+            card()
+        };
+        panel.show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = spacing;
             ui.horizontal(|ui| {
-                ui.heading(if zh {
-                    "声音与麦克风"
-                } else {
-                    "Sound and microphone"
-                });
+                ui.heading(if zh { "音频路由" } else { "Audio routing" });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.button(if zh { "高级" } else { "Advanced" }).clicked() {
                         self.audio_advanced = true;
                     }
                 });
             });
-            ui.add_space(8.0);
+            ui.add_space(spacing * 0.5);
             ui.horizontal(|ui| {
                 for (action, en, chinese) in [
                     (AudioPreset::Listen, "Listen", "收听"),
@@ -950,10 +776,10 @@ impl Desktop {
                     }
                 }
             });
-            ui.add_space(12.0);
+            ui.add_space(spacing);
             egui::Grid::new("audio routes")
                 .num_columns(2)
-                .spacing([22.0, 11.0])
+                .spacing([22.0, spacing])
                 .show(ui, |ui| {
                     for (index, (label, route, capture)) in [
                         (
@@ -1014,6 +840,7 @@ impl Desktop {
                     };
                     egui::ComboBox::from_id_salt("audio target")
                         .width(230.0)
+                        .truncate()
                         .selected_text(if audio.target.is_empty() {
                             default
                         } else {
@@ -1081,10 +908,10 @@ impl Desktop {
                 profile.audio = audio;
             });
         }
-        self.volume(ui);
+        self.volume(ui, panel);
     }
 
-    fn volume(&mut self, ui: &mut egui::Ui) {
+    fn volume(&mut self, ui: &mut egui::Ui, panel: Frame) {
         let (Some(engine), Some(profile)) = (&mut self.engine, &self.profile) else {
             return;
         };
@@ -1104,9 +931,9 @@ impl Desktop {
                 }
             });
         let mut result = Ok(());
-        ui.add_space(12.0);
-        card().show(ui, |ui| {
-            ui.horizontal(|ui| {
+        panel.show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
                 ui.label(if self.chinese {
                     "设备音量"
                 } else {
@@ -1114,6 +941,8 @@ impl Desktop {
                 });
                 let previous = gain.peer.clone();
                 egui::ComboBox::from_id_salt("gain peer")
+                    .width(173.0)
+                    .truncate()
                     .selected_text(&gain.peer)
                     .show_ui(ui, |ui| {
                         for peer in &engine.peers {
@@ -1166,11 +995,28 @@ impl Desktop {
         let mut keep = true;
         let mut save = false;
         let current_id = self.profile.as_ref().map(|profile| profile.id.clone());
+        if let Some(pair) = self.live_layout() {
+            egui::Window::new(self.text("Screen layout", "屏幕布局"))
+                .collapsible(false)
+                .open(&mut keep)
+                .show(context, |ui| {
+                    let mut preview = pair.clone();
+                    drag_layout(ui, &mut preview, false);
+                    ui.label(self.text(
+                        "Arrange these screens on the computer that sent the invitation.",
+                        "请在发出邀请的电脑上调整屏幕布局。",
+                    ));
+                });
+            if keep {
+                self.layout = Some(layout);
+            }
+            return;
+        }
         egui::Window::new(self.text("Adjust screen layout", "调整设备布局"))
             .collapsible(false)
             .open(&mut keep)
             .show(context, |ui| {
-                if drag_layout(ui, &mut layout) {
+                if drag_layout(ui, &mut layout, true) {
                     ui.label(self.text("That position is occupied", "该位置已有设备"));
                 }
                 ui.add_space(9.0);
@@ -1219,10 +1065,10 @@ fn rate(bytes_per_second: f64) -> String {
 }
 
 impl eframe::App for Desktop {
-    fn logic(&mut self, context: &UiContext, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, context: &UiContext, frame: &mut eframe::Frame) {
         if self.background {
             self.background = false;
-            self.hide(context);
+            self.hide(context, frame);
         }
         while let Ok(action) = self.tray_events.try_recv() {
             match action {
@@ -1249,7 +1095,7 @@ impl eframe::App for Desktop {
                     self.tray_ready = available;
                     if available {
                         self.recovery.stop();
-                    } else if self.hidden && !self.hide(context) {
+                    } else if self.hidden && !self.hide(context, frame) {
                         self.reveal(context);
                     }
                 }
@@ -1263,12 +1109,12 @@ impl eframe::App for Desktop {
             && context
                 .input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma))
         {
-            self.page = Page::Settings;
+            self.navigate(Page::Settings);
         }
         if context.input(|input| input.viewport().close_requested())
             && (cfg!(target_os = "macos") || self.close_to_tray)
             && !self.quitting
-            && self.hide(context)
+            && self.hide(context, frame)
         {
             context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
@@ -1318,30 +1164,10 @@ impl eframe::App for Desktop {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        Frame::new()
-            .fill(BACKGROUND)
-            .inner_margin(Margin::same(24))
-            .show(ui, |ui| {
-                ui.set_min_size(ui.available_size());
-                self.heading(ui);
-                match self.page {
-                    Page::Workspace => self.workspace(ui),
-                    Page::Audio => self.audio(ui),
-                    Page::Settings => self.preferences(ui),
-                }
-                if self.profile.is_none() {
-                    ui.add_space(10.0);
-                    self.language(ui);
-                }
-                if let Some((error, status)) = &self.status {
-                    ui.add_space(12.0);
-                    ui.label(RichText::new(status).color(if *error {
-                        Color32::from_rgb(149, 57, 37)
-                    } else {
-                        LIVE
-                    }));
-                }
-            });
+        if self.hidden {
+            return;
+        }
+        self.shell(ui);
         self.layout_editor(ui.ctx());
         self.invitation_window(ui.ctx());
         if let Some(mut advanced) = self.advanced.take() {
@@ -1398,6 +1224,7 @@ fn audio_route(
     };
     egui::ComboBox::from_id_salt(("route", index))
         .width(230.0)
+        .truncate()
         .selected_text(selected)
         .show_ui(ui, |ui| {
             if ui
@@ -1483,7 +1310,7 @@ fn virtual_device(device: &AudioDevice) -> bool {
 
 fn primary(ui: &mut egui::Ui, title: &str) -> egui::Response {
     ui.add(
-        egui::Button::new(RichText::new(title).color(PAPER).strong())
+        egui::Button::new(RichText::new(title).font(emphasis(14.0)).color(PAPER))
             .fill(ACCENT)
             .corner_radius(6)
             .min_size(Vec2::new(110.0, 30.0)),
@@ -1494,48 +1321,11 @@ fn card() -> Frame {
     Frame::new()
         .fill(PAPER)
         .stroke(Stroke::new(1.0, BORDER))
-        .corner_radius(CornerRadius::same(11))
+        .corner_radius(CornerRadius::same(9))
         .inner_margin(Margin::same(17))
 }
 
-fn configure(context: &UiContext) {
-    context.set_theme(egui::ThemePreference::Light);
-    let mut style = (*context.style_of(egui::Theme::Light)).clone();
-    style.visuals = egui::Visuals::light();
-    style.visuals.override_text_color = Some(INK);
-    style.visuals.selection.bg_fill = Color32::from_rgb(206, 231, 225);
-    style.visuals.panel_fill = BACKGROUND;
-    style.visuals.window_fill = PAPER;
-    style.spacing.item_spacing = Vec2::new(9.0, 9.0);
-    context.set_style_of(egui::Theme::Light, style);
-    #[cfg(target_os = "macos")]
-    let font_paths = &[
-        "/System/Library/Fonts/PingFang.ttc",
-        "/System/Library/Fonts/STHeiti Light.ttc",
-    ];
-    #[cfg(target_os = "windows")]
-    let font_paths = &[
-        "C:\\Windows\\Fonts\\msyh.ttc",
-        "C:\\Windows\\Fonts\\simhei.ttf",
-    ];
-    #[cfg(target_os = "linux")]
-    let font_paths = &[
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
-    ];
-    if let Some(font) = font_paths.iter().find_map(|path| fs::read(path).ok()) {
-        let mut fonts = egui::FontDefinitions::default();
-        fonts
-            .font_data
-            .insert("cjk".into(), Arc::new(FontData::from_owned(font)));
-        if let Some(proportional) = fonts.families.get_mut(&FontFamily::Proportional) {
-            proportional.push("cjk".into());
-        }
-        context.set_fonts(fonts);
-    }
-}
-
-fn drag_layout(ui: &mut egui::Ui, screens: &mut [Screen]) -> bool {
+fn drag_layout(ui: &mut egui::Ui, screens: &mut [Screen], editable: bool) -> bool {
     if screens.is_empty() {
         return false;
     }
@@ -1565,7 +1355,15 @@ fn drag_layout(ui: &mut egui::Ui, screens: &mut [Screen]) -> bool {
         let center = canvas.min + Vec2::new((col + 0.5) * width, (row + 0.5) * height);
         let tile = egui::Rect::from_center_size(center, Vec2::new(width - 8.0, height - 8.0));
         let id = ui.make_persistent_id(("screen drag", &screen.name));
-        let response = ui.interact(tile, id, Sense::drag());
+        let response = ui.interact(
+            tile,
+            id,
+            if editable {
+                Sense::drag()
+            } else {
+                Sense::hover()
+            },
+        );
         let mut moved = Vec2::ZERO;
         if response.drag_started()
             && let Some(origin) = ui.input(|input| input.pointer.press_origin())
@@ -1600,14 +1398,11 @@ fn drag_layout(ui: &mut egui::Ui, screens: &mut [Screen]) -> bool {
             Stroke::new(1.0, ACCENT),
             egui::StrokeKind::Inside,
         );
-        let count = ((width - 14.0) / 8.0) as usize;
-        let label: String = screen.name.chars().take(count).collect();
-        painter.text(
-            center + moved,
-            egui::Align2::CENTER_CENTER,
-            label,
-            egui::FontId::proportional(12.0),
-            INK,
+        workspace::device_name(
+            &painter,
+            tile.translate(moved).shrink(4.0),
+            &screen.name,
+            12.0,
         );
     }
     if let Some((index, x, y)) = candidate {

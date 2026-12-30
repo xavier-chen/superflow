@@ -20,18 +20,21 @@ cargo build --locked --release --features desktop --manifest-path rust/Cargo.tom
 rust/target/release/superflow-rust ui
 ```
 
-The desktop app can create or join a workspace, manage devices and audio
-routes, and follow the system language or use English or Simplified Chinese.
-It inherits the existing Go desktop language and reconnect preference on
-first launch. Drag devices in
-the layout editor to set their positions. The workspace shows round-trip
-latency and transfer rates, and connected peers have individual system
-sound volume controls. Closing the
-workspace window keeps sharing active when a tray is available. Use the
-tray menu to reopen it or quit. The desktop build also supports the existing
+On the computer that created the workspace, choose **Overview → Arrange
+screens** to position devices. A node with only its own screen in its saved
+profile displays the pair of screens negotiated at connection time. The
+desktop clears this preview on disconnect and leaves the profile unchanged.
+
+**Overview** shows round-trip latency and transfer rates. **Audio &
+microphone** offers separate volume controls for connected peers. Choose the
+system language, English or Simplified Chinese in **Settings**. On first
+launch, the Rust app inherits the Go app's language and reconnect preference.
+
+Use the tray menu to reopen the workspace or quit. When a Linux desktop
+has no tray service, launching SuperFlow again reveals the hidden window
+and keeps its connections active. The desktop binary also supports the
 headless commands for testing and background nodes.
-When the Linux desktop has no tray service, reopening the application
-reveals the existing window and keeps its connections active.
+
 Open **Remote windows** from the workspace to browse a connected device's
 windows or displays while keyboard, mouse, clipboard, and audio stay active.
 Use **Share screen** on macOS or Linux X11 to send a window or display to a
@@ -110,7 +113,7 @@ keyboard and mouse focus to one device at a time. New paired devices are
 added to the saved layout when automatic placement is enabled. Press
 Ctrl+Alt+Esc to return to the local desktop during an outbound handoff.
 
-## Run on Linux X11
+## Run on Linux
 
 Build SuperFlow with the same Cargo command and launch it from the X11
 session, passing `"$HOME/.config/SuperFlow/v2.json"` to `--config`. Stop the Go
@@ -120,7 +123,13 @@ the capture if an outbound handoff is active.
 Linux window and display capture use X11 shared memory when available and
 can also capture through a regular X11 connection. [X.Org MIT-SHM guide](https://www.x.org/releases/X11R7.6-RC1/doc/xextproto/shm.pdf#page=6)
 
-On Wayland, set `input_devices` to the readable keyboard and mouse paths
+On Wayland, SuperFlow checks that it can connect to the X display before
+selecting XWayland for the main window. This lets the tray hide and restore
+the window. Without XWayland, restore the minimized window from the desktop
+overview. The sharing process keeps `WAYLAND_DISPLAY` and uses evdev and
+uinput in both cases. Window and display capture still requires an X11 session.
+
+Set `input_devices` to the readable keyboard and mouse paths
 under `/dev/input/by-id` and grant the user access to `/dev/uinput`.
 Set `screen_width` and `screen_height` when an XWayland display is unavailable.
 Use Ctrl+Alt+F12 to switch to the first available peer and Ctrl+Alt+Esc to
@@ -209,6 +218,14 @@ frame from a Go sender.
 Set `SUPERFLOW_RUST_DESKTOP_X11=1` with the desktop build, Xvfb, and a separate
 D-Bus session to verify that the workspace hides on close and reopens only
 from its tray icon.
+
+To check that the window also paints its contents after a background launch
+with both display variables set, install `gdbus` and run
+
+```sh
+dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24 -noreset" \
+  cargo test --locked --manifest-path rust/Cargo.toml --features desktop --test linux_tray -- --ignored
+```
 
 Set `SUPERFLOW_RUST_DISCOVERY=1` in a test environment with an isolated
 multicast-capable network to test discovery with the Go build.

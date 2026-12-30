@@ -1,65 +1,88 @@
 <p align="center">
-  <img src="docs/assets/superflow-logo.svg" width="250" alt="SuperFlow">
+  <img src="docs/assets/superflow-logo.svg" width="218" alt="SuperFlow">
 </p>
 
-<h1 align="center">让多台电脑共用一个工作空间</h1>
+<h1 align="center">让多台电脑共用一套键鼠</h1>
 
 <p align="center">
-  在 macOS、Windows 和 Linux 之间共享键鼠、剪贴板和声音。打开已配对电脑上的窗口或桌面，直接在本机查看和操作。
+  把鼠标移过屏幕边缘，就能在 Mac、Linux 工作站和 Windows 电脑之间切换。<br>
+  跨设备复制文本、共享声音和麦克风，或在本机打开另一台电脑上的应用窗口。
 </p>
 
 <p align="center">
-  <strong><a href="#下载">下载 1.0</a></strong>
+  <strong><a href="#下载">下载</a></strong>
   &nbsp;·&nbsp; <a href="#快速开始">快速开始</a>
-  &nbsp;·&nbsp; <a href="#屏幕共享">屏幕共享</a>
+  &nbsp;·&nbsp; <a href="#共享窗口与桌面">屏幕共享</a>
+  &nbsp;·&nbsp; <a href="#从源码构建">从源码构建</a>
   &nbsp;·&nbsp; <a href="README.md" lang="en">English</a>
+</p>
+
+<p align="center">
+  <a href="docs/assets/workspace.zh-CN.png"><img src="docs/assets/workspace.zh-CN.png" width="960" alt="SuperFlow 概览展示三台电脑的相对位置、两台已连接设备、实时网络状态和共享功能"></a>
+</p>
+
+<p align="center">
+  <sub><code>main</code> 分支的概览界面 · 截图来自三台示例设备组成的本地测试环境</sub>
 </p>
 
 ## 下载
 
-**SuperFlow 1.0** 已使用 Rust 实现。 [发行说明与 SHA-256 校验值](https://github.com/xavier-chen/superflow/releases/tag/v1.0.0)
+**新版工作区和 Wayland 托盘黑屏修复已合入 `main`。** 如需立即体验，请[从源码构建](#从源码构建)。下方已发布的 **v1.0.0** 安装包仍使用上一版界面。
 
-| 系统 | 下载 |
+| 平台 | SuperFlow 1.0.0 |
 | --- | --- |
 | macOS 14.2+ | [Apple 芯片](https://github.com/xavier-chen/superflow/releases/download/v1.0.0/SuperFlow-1.0.0-macos-arm64.zip) |
 | Windows 10+ | [x64](https://github.com/xavier-chen/superflow/releases/download/v1.0.0/SuperFlow-1.0.0-windows-amd64.zip) |
-| Linux | [x64](https://github.com/xavier-chen/superflow/releases/download/v1.0.0/SuperFlow-1.0.0-linux-amd64.tar.gz) · [ARM64](https://github.com/xavier-chen/superflow/releases/download/v1.0.0/SuperFlow-1.0.0-linux-arm64.tar.gz) |
+| Linux | [x64 · glibc 2.39+](https://github.com/xavier-chen/superflow/releases/download/v1.0.0/SuperFlow-1.0.0-linux-amd64.tar.gz) · [ARM64 · glibc 2.31+](https://github.com/xavier-chen/superflow/releases/download/v1.0.0/SuperFlow-1.0.0-linux-arm64.tar.gz) |
 
-Linux x64 包要求 glibc 2.39 或更新版本，ARM64 包要求 glibc 2.31 或更新版本。macOS 包使用临时签名，尚未通过 Apple 公证。 [Apple 关于打开下载应用的说明](https://support.apple.com/zh-cn/102445)
+[发行说明与 SHA-256 校验值](https://github.com/xavier-chen/superflow/releases/tag/v1.0.0) · macOS 应用使用临时签名，尚未通过 Apple 公证。[Apple 关于打开下载应用的说明](https://support.apple.com/zh-cn/102445)
 
 ## 快速开始
 
-1. 解压并打开 SuperFlow。选择 **设置 → 安装到当前用户**，将应用添加到本机。
-2. 在第一台电脑选择 **创建工作区**，再选择 **添加设备 → 复制邀请**。在另一台电脑选择 **通过邀请加入**，粘贴邀请并连接。
-3. 在 **设备 → 设备布局 → 调整布局** 中按实际摆放排列屏幕。将鼠标移过相邻屏幕的边缘即可切换。按 `Ctrl+Alt+Esc` 返回本机。
+在每台电脑上解压并打开 SuperFlow。完成首次设置后，可选择 **设置 → 安装到当前用户**，将应用添加到本机应用列表。
 
-| 功能 | 用法 |
+1. **创建工作区。** 在第一台电脑上打开 SuperFlow，选择 **创建工作区**，再点 **添加设备 → 复制邀请**。
+2. **连接第二台电脑。** 选择 **通过邀请加入**，粘贴邀请并点击 **连接**。请仅向你信任的设备发送邀请。
+3. **排列屏幕。** 在第一台电脑上打开 **概览 → 调整布局**，按桌上显示器的实际位置拖动设备，然后点击 **保存布局**。如果使用 v1.0.0，入口在 **设备 → 设备布局 → 调整布局**。
+
+把鼠标移过相邻屏幕的边缘即可切换电脑。按 <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>Esc</kbd> 随时返回本机。
+
+**从 Go 版升级**时，请先退出当前电脑上的旧应用。Rust 版会沿用 v2 配置，保留配对、屏幕位置和音频设置。你可以逐台升级。
+
+## 新版工作区
+
+**概览**集中显示设备位置、在线状态、平均往返延迟和实时传输速率。缩小窗口后，侧边栏自动收起为图标，设备布局和共享功能入口仍在同一屏内。如果屏幕位置由第一台电脑管理，点击 **查看布局** 即可看到连接时收到的排列方式。
+
+| 入口 | 用法 |
 | --- | --- |
-| **键盘与鼠标** | 跨屏移动鼠标，在当前电脑上输入和操作。 |
-| **文本剪贴板** | 在已配对的电脑之间复制和粘贴文本。 |
-| **声音与麦克风** | 收听或发送系统声音，混合多台设备的声音并分别调整音量，也可以单独设置麦克风路由。 |
-| **托盘与菜单栏** | 关闭工作区窗口后继续共享，从托盘或菜单栏重新打开。 |
-| **界面语言** | 跟随系统语言，或在设置中选择简体中文与英文。 |
+| **设备** | 选择一台已连接的电脑，查看它的窗口，或向它共享本机画面。 |
+| **声音与麦克风** | 发送系统声音，单独设置麦克风的传输方向，并为每台设备调整音量。 |
+| **键鼠与剪贴板** | 分别开关键鼠共享和文本剪贴板同步。 |
+| **设置** | 设置登录后自动共享，选择简体中文、英文或跟随系统语言。 |
 
-**从 Go 版升级**时，请先退出这台设备上的旧应用，再打开 1.0。SuperFlow 会沿用 v2 配置，保留设备身份、配对、音频设置和屏幕布局。仍运行 Go 版的设备可以继续配对使用。
+关闭窗口后，共享可在后台继续运行。点击 macOS 菜单栏或系统托盘中的 SuperFlow 图标即可重新打开。
 
-## 屏幕共享
+### Linux 与 Wayland
 
-在 **设备** 页选择 **远端窗口**，再选 **窗口** 或 **桌面**。打开后可启用键鼠操作，也可以让源窗口匹配本机查看器尺寸。H.264 画面通过已配对设备之间的加密连接传输。
+在 Wayland 桌面上，SuperFlow 会优先通过 **XWayland** 显示工作区，修复从托盘恢复窗口时出现的黑屏。没有 XWayland 时，窗口会最小化，可从系统的窗口概览中恢复。
 
-macOS 和 Linux X11 支持发起窗口与桌面共享。Windows 支持接收、查看和操作共享画面。macOS 采集需要屏幕与系统音频录制权限，键鼠共享需要辅助功能和输入监控权限。Linux Wayland 的键鼠共享需要访问已配置的输入设备和 `/dev/uinput`。 [平台设置与屏幕共享说明](rust/README.md)
+这两种情况下，键鼠共享都继续使用 **evdev** 和 **uinput**。需要允许访问选定的输入设备和 `/dev/uinput`。详见 [Linux 配置指南](rust/README.md#run-on-linux)。
+
+## 共享窗口与桌面
+
+在 **设备** 页找到目标电脑，点击 **远端窗口**。选择 **窗口** 只打开一个应用窗口，选择 **桌面** 则查看整个显示器。勾选 **允许操作** 后，即可用本机键鼠控制远端。共享单个窗口时，还可以让源窗口匹配本机查看器的尺寸。
+
+SuperFlow 通过现有的加密连接传输 H.264 视频。macOS 和 Linux X11 可以共享窗口与桌面，Windows 可以接收、查看和操作共享画面。XWayland 兼容仅针对工作区窗口，目前还不支持采集原生 Wayland 桌面。
+
+macOS 共享画面需要开启 **屏幕与系统音频录制** 权限，共享键鼠需要开启 **辅助功能** 和 **输入监控** 权限。
 
 ## 从源码构建
 
-安装 Rust 和 Cargo 后，在仓库根目录运行下面的命令。
+安装 Rust 和[对应平台的依赖](rust/README.md)后，在仓库根目录运行以下命令。
 
 ```sh
 cargo build --locked --release --features desktop --bin superflow-rust --manifest-path rust/Cargo.toml
 rust/target/release/superflow-rust ui
 ```
 
-构建依赖、打包、音频路由和互通测试见 [Rust 开发指南](rust/README.md)。旧版实现见 [Go 开发指南](docs/GO.md)。
-
-## 项目链接
-
-[发行记录](https://github.com/xavier-chen/superflow/releases) · [反馈问题](https://github.com/xavier-chen/superflow/issues/new) · [开源致谢](ACKNOWLEDGMENTS.md#开源致谢)
+[Rust 开发指南](rust/README.md) · [Go 开发指南](docs/GO.md) · [反馈问题](https://github.com/xavier-chen/superflow/issues/new) · [开源致谢](ACKNOWLEDGMENTS.md#开源致谢)
