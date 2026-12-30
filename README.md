@@ -22,20 +22,22 @@
 </p>
 
 <p align="center">
-  <sub>Overview on the <code>main</code> branch · Three example devices in a local test session</sub>
+  <sub>SuperFlow 1.0.1 · Overview with three devices in a local test session</sub>
 </p>
 
 ## Download
 
-**The redesigned workspace and the Wayland tray fix are on `main`.** [Build from source](#build-from-source) to try them now. The published **v1.0.0** packages below use the earlier interface.
+**New in 1.0.1** · See your screen layout, connection quality and sharing controls in one view. On Linux, the update fixes a black window when reopening SuperFlow from the tray on [Wayland](#linux-and-wayland).
 
-| Platform | SuperFlow 1.0.0 |
+| Platform | SuperFlow 1.0.1 |
 | --- | --- |
-| macOS 14.2+ | [Apple silicon](https://github.com/xavier-chen/superflow/releases/download/v1.0.0/SuperFlow-1.0.0-macos-arm64.zip) |
-| Windows 10+ | [x64](https://github.com/xavier-chen/superflow/releases/download/v1.0.0/SuperFlow-1.0.0-windows-amd64.zip) |
-| Linux | [x64 · glibc 2.39+](https://github.com/xavier-chen/superflow/releases/download/v1.0.0/SuperFlow-1.0.0-linux-amd64.tar.gz) · [ARM64 · glibc 2.31+](https://github.com/xavier-chen/superflow/releases/download/v1.0.0/SuperFlow-1.0.0-linux-arm64.tar.gz) |
+| macOS 14.2+ | [Apple silicon](https://github.com/xavier-chen/superflow/releases/download/v1.0.1/SuperFlow-1.0.1-macos-arm64.zip) |
+| Windows 10+ | [x64](https://github.com/xavier-chen/superflow/releases/download/v1.0.1/SuperFlow-1.0.1-windows-amd64.zip) |
+| Linux | [x64 · glibc 2.39+](https://github.com/xavier-chen/superflow/releases/download/v1.0.1/SuperFlow-1.0.1-linux-amd64.tar.gz) · [ARM64 · glibc 2.31+](https://github.com/xavier-chen/superflow/releases/download/v1.0.1/SuperFlow-1.0.1-linux-arm64.tar.gz) |
 
-[Release notes and SHA-256 checksums](https://github.com/xavier-chen/superflow/releases/tag/v1.0.0) · The macOS app is ad hoc signed and has not been notarized. [Apple’s guide to opening downloaded apps](https://support.apple.com/en-us/102445)
+[Release notes](https://github.com/xavier-chen/superflow/releases/tag/v1.0.1) · [SHA-256 checksums](https://github.com/xavier-chen/superflow/releases/download/v1.0.1/SHA256SUMS.txt)
+
+The macOS app is ad hoc signed and has not been notarized. [Apple’s guide to opening downloaded apps](https://support.apple.com/en-us/102445)
 
 ## Quick start
 
@@ -43,7 +45,7 @@ Extract the archive and open SuperFlow on each computer. To keep the app in your
 
 1. **Create a workspace.** Open SuperFlow on your first computer and choose **Create a workspace**. Select **Add device → Copy invitation**.
 2. **Pair a second computer.** Choose **Join with an invitation**, paste the invitation and select **Connect**. Share invitations only with devices you trust.
-3. **Arrange the screens.** On the first computer, open **Overview → Arrange screens** and drag the devices into the same positions as your monitors. Choose **Save layout**. In v1.0.0, use **Devices → Screen layout → Adjust**.
+3. **Arrange the screens.** On the first computer, open **Overview → Arrange screens** and drag the devices into the same positions as your monitors. Choose **Save layout**.
 
 Move the pointer across a shared edge to switch computers. Press <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>Esc</kbd> to return to the local computer.
 

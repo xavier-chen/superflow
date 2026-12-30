@@ -22,20 +22,22 @@
 </p>
 
 <p align="center">
-  <sub><code>main</code> 分支的概览界面 · 截图来自三台示例设备组成的本地测试环境</sub>
+  <sub>SuperFlow 1.0.1 概览 · 截图来自三台示例设备组成的本地测试环境</sub>
 </p>
 
 ## 下载
 
-**新版工作区和 Wayland 托盘黑屏修复已合入 `main`。** 如需立即体验，请[从源码构建](#从源码构建)。下方已发布的 **v1.0.0** 安装包仍使用上一版界面。
+**1.0.1 更新** · 在概览页即可查看屏幕布局、连接质量和共享开关。Linux 版修复了在 [Wayland 桌面](#linux-与-wayland)上从托盘重新打开窗口时出现的黑屏。
 
-| 平台 | SuperFlow 1.0.0 |
+| 平台 | SuperFlow 1.0.1 |
 | --- | --- |
-| macOS 14.2+ | [Apple 芯片](https://github.com/xavier-chen/superflow/releases/download/v1.0.0/SuperFlow-1.0.0-macos-arm64.zip) |
-| Windows 10+ | [x64](https://github.com/xavier-chen/superflow/releases/download/v1.0.0/SuperFlow-1.0.0-windows-amd64.zip) |
-| Linux | [x64 · glibc 2.39+](https://github.com/xavier-chen/superflow/releases/download/v1.0.0/SuperFlow-1.0.0-linux-amd64.tar.gz) · [ARM64 · glibc 2.31+](https://github.com/xavier-chen/superflow/releases/download/v1.0.0/SuperFlow-1.0.0-linux-arm64.tar.gz) |
+| macOS 14.2+ | [Apple 芯片](https://github.com/xavier-chen/superflow/releases/download/v1.0.1/SuperFlow-1.0.1-macos-arm64.zip) |
+| Windows 10+ | [x64](https://github.com/xavier-chen/superflow/releases/download/v1.0.1/SuperFlow-1.0.1-windows-amd64.zip) |
+| Linux | [x64 · glibc 2.39+](https://github.com/xavier-chen/superflow/releases/download/v1.0.1/SuperFlow-1.0.1-linux-amd64.tar.gz) · [ARM64 · glibc 2.31+](https://github.com/xavier-chen/superflow/releases/download/v1.0.1/SuperFlow-1.0.1-linux-arm64.tar.gz) |
 
-[发行说明与 SHA-256 校验值](https://github.com/xavier-chen/superflow/releases/tag/v1.0.0) · macOS 应用使用临时签名，尚未通过 Apple 公证。[Apple 关于打开下载应用的说明](https://support.apple.com/zh-cn/102445)
+[发行说明](https://github.com/xavier-chen/superflow/releases/tag/v1.0.1) · [SHA-256 校验值](https://github.com/xavier-chen/superflow/releases/download/v1.0.1/SHA256SUMS.txt)
+
+macOS 应用使用临时签名，尚未通过 Apple 公证。[Apple 关于打开下载应用的说明](https://support.apple.com/zh-cn/102445)
 
 ## 快速开始
 
@@ -43,7 +45,7 @@
 
 1. **创建工作区。** 在第一台电脑上打开 SuperFlow，选择 **创建工作区**，再点 **添加设备 → 复制邀请**。
 2. **连接第二台电脑。** 选择 **通过邀请加入**，粘贴邀请并点击 **连接**。请仅向你信任的设备发送邀请。
-3. **排列屏幕。** 在第一台电脑上打开 **概览 → 调整布局**，按桌上显示器的实际位置拖动设备，然后点击 **保存布局**。如果使用 v1.0.0，入口在 **设备 → 设备布局 → 调整布局**。
+3. **排列屏幕。** 在第一台电脑上打开 **概览 → 调整布局**，按桌上显示器的实际位置拖动设备，然后点击 **保存布局**。
 
 把鼠标移过相邻屏幕的边缘即可切换电脑。按 <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>Esc</kbd> 随时返回本机。
 
